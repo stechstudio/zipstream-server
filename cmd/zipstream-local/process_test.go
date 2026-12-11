@@ -104,11 +104,10 @@ func newRig(t *testing.T) *rig {
 		if r.cmd != nil && r.cmd.Process != nil {
 			r.cmd.Process.Kill()
 		}
-		// Workers left draining get SIGTERM; give them a moment, then clean up.
-		os.RemoveAll(dir)
 		if t.Failed() && r.log != nil {
 			t.Logf("server log:\n%s", r.log.String())
 		}
+		os.RemoveAll(dir)
 	})
 	return r
 }
@@ -388,4 +387,176 @@ func TestParentRemovesStaleSocket(t *testing.T) {
 	r := newRig(t)
 	os.WriteFile(r.sock, nil, 0o600)
 	r.start(binary(t, "vtest"))
+}
+
+// link points r.dir/current at target, atomically, as zipstream:install does.
+func (r *rig) link(target string) string {
+	r.t.Helper()
+	cur := filepath.Join(r.dir, "current")
+	tmp := cur + ".tmp"
+	os.Remove(tmp)
+	if err := os.Symlink(target, tmp); err != nil {
+		r.t.Fatal(err)
+	}
+	if err := os.Rename(tmp, cur); err != nil {
+		r.t.Fatal(err)
+	}
+	return cur
+}
+
+// touch moves the config's modification time, as zipstream:reload does.
+func (r *rig) touch() {
+	b, _ := os.ReadFile(r.cfg)
+	tmp := r.cfg + ".tmp"
+	os.WriteFile(tmp, b, 0o600)
+	os.Rename(tmp, r.cfg)
+}
+
+func (r *rig) waitNewWorker(old healthReply) healthReply {
+	r.t.Helper()
+	var h healthReply
+	r.waitFor("a new worker", func() bool {
+		var err error
+		h, err = r.health()
+		return err == nil && h.PID != old.PID
+	})
+	return h
+}
+
+func TestReloadOnConfigTouch(t *testing.T) {
+	r := newRig(t)
+	r.start(binary(t, "vtest"))
+	old := r.mustHealth()
+	r.touch()
+	h := r.waitNewWorker(old)
+	if h.StartedAt == old.StartedAt {
+		t.Fatalf("started_at unchanged: %+v", h)
+	}
+	r.waitGone(old.PID)
+	// The old worker closing its listener must leave the socket working.
+	if err := r.fullDownload(r.secret); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReloadOnCurrentSwap(t *testing.T) {
+	r := newRig(t)
+	next := binary(t, "vnext")
+	r.start(r.link(binary(t, "vtest")))
+	old := r.mustHealth()
+	r.link(next)
+	if h := r.waitNewWorker(old); h.Build != "vnext" {
+		t.Fatalf("build %q", h.Build)
+	}
+}
+
+func TestReloadUnderLoad(t *testing.T) {
+	r := newRig(t)
+	next := binary(t, "vnext")
+	first := binary(t, "vtest")
+	r.start(r.link(first))
+
+	stop := make(chan struct{})
+	var mu sync.Mutex
+	var failures []error
+	runs := 0
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				err := r.fullDownload(r.secret)
+				mu.Lock()
+				runs++
+				if err != nil {
+					failures = append(failures, err)
+				}
+				mu.Unlock()
+			}
+		}()
+	}
+	for _, target := range []string{next, first, next} {
+		old := r.mustHealth()
+		r.link(target)
+		r.waitNewWorker(old)
+		time.Sleep(300 * time.Millisecond)
+	}
+	close(stop)
+	wg.Wait()
+	if len(failures) > 0 || runs < 10 {
+		t.Fatalf("%d runs, failures: %v", runs, failures)
+	}
+}
+
+func TestReloadKeepsDownloadAndOldLinks(t *testing.T) {
+	r := newRig(t)
+	r.start(binary(t, "vtest"))
+	old := r.mustHealth()
+	d := r.startDownload(r.mustCreate())
+	id := r.mustCreate() // handed out by the old worker
+	r.touch()
+	r.waitNewWorker(old)
+
+	res, err := r.client.Get("http://z/zips/" + id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := io.ReadAll(res.Body)
+	res.Body.Close()
+	if err != nil || res.StatusCode != 200 {
+		t.Fatalf("old link: %d %v", res.StatusCode, err)
+	}
+	r.checkZip(b, res.ContentLength)
+	r.finish(d)
+	r.waitGone(old.PID)
+}
+
+func TestFailedReloadKeepsOldWorker(t *testing.T) {
+	r := newRig(t)
+	r.start(r.link(binary(t, "vtest")))
+	old := r.mustHealth()
+	broken := filepath.Join(r.dir, "broken")
+	os.WriteFile(broken, []byte("#!/bin/sh\necho broken >&2\nexit 1\n"), 0o755)
+	r.link(broken)
+	time.Sleep(3500 * time.Millisecond)
+	h := r.mustHealth()
+	if h.PID != old.PID || h.Build != "vtest" {
+		t.Fatalf("old worker replaced: %+v", h)
+	}
+	if n := strings.Count(r.log.String(), "broken"); n != 1 {
+		t.Fatalf("broken worker started %d times:\n%s", n, r.log.String())
+	}
+	// A later change is tried again.
+	r.link(binary(t, "vnext"))
+	if h := r.waitNewWorker(old); h.Build != "vnext" {
+		t.Fatalf("build %q", h.Build)
+	}
+}
+
+func TestSighupReloads(t *testing.T) {
+	r := newRig(t)
+	r.start(binary(t, "vtest"))
+	old := r.mustHealth()
+	r.signal(r.cmd.Process.Pid, syscall.SIGHUP)
+	r.waitNewWorker(old)
+}
+
+func TestChangedSecretTakesEffect(t *testing.T) {
+	r := newRig(t)
+	r.start(binary(t, "vtest"))
+	old := r.mustHealth()
+	r.writeConfig("s2")
+	r.waitNewWorker(old)
+	if _, err := r.create("s2"); err != nil {
+		t.Fatalf("new secret refused: %v", err)
+	}
+	if _, err := r.create("s1"); err == nil {
+		t.Fatal("old secret still accepted")
+	}
 }

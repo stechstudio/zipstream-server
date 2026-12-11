@@ -26,6 +26,10 @@ func runWorker(cfgPath string) error {
 	if err != nil {
 		return err
 	}
+	// FileListener briefly puts the shared socket in blocking mode (it calls
+	// os.File.Fd, then sets the copy back to non-blocking). The window is two
+	// syscalls long; the parent avoids Fd entirely, since its window would
+	// span a whole worker start.
 	f := os.NewFile(listenerFD, "listener")
 	ln, err := net.FileListener(f)
 	f.Close()

@@ -21,22 +21,23 @@ const readyTimeout = 10 * time.Second
 // only ever sees the parent.
 type parent struct {
 	self    string // how we were started (bin/current), so workers follow the link
+	path    string // self, found on PATH if it has no slash
 	cfgPath string
-	lnFile  *os.File // the listening socket, handed to every worker as fd 3
-	spawn   chan spawnReq
+	// ln is the listening socket, handed to every worker as fd 3. It's
+	// reached through raw, never os.File.Fd: Fd puts the socket in blocking
+	// mode, and the mode is shared with every worker. A worker that then
+	// calls accept blocks in the kernel, and can't drain until another
+	// connection arrives.
+	raw   syscall.RawConn
+	spawn chan func()
 }
 
 type worker struct {
 	pid   int
-	cmd   *exec.Cmd
+	proc  *os.Process
 	ready chan struct{} // closed when it reports ready
 	done  chan struct{} // closed when it exits
 	err   error
-}
-
-type spawnReq struct {
-	cmd *exec.Cmd
-	err chan error
 }
 
 func runParent(self, cfgPath string) error {
@@ -48,17 +49,23 @@ func runParent(self, cfgPath string) error {
 	if err != nil {
 		return err
 	}
-	lnFile, err := ln.File()
-	ln.Close()
+	raw, err := ln.SyscallConn()
 	if err != nil {
 		return err
 	}
-	p := &parent{self: self, cfgPath: cfgPath, lnFile: lnFile, spawn: make(chan spawnReq)}
+	path, err := exec.LookPath(self)
+	if err != nil {
+		return err
+	}
+	p := &parent{self: self, path: path, cfgPath: cfgPath, raw: raw, spawn: make(chan func())}
 	go spawner(p.spawn)
 
 	sigs := make(chan os.Signal, 4)
 	signal.Notify(sigs, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
 
+	// Snapshot the files before each start, so a change made while a worker
+	// starts up is compared against what that worker actually loaded.
+	activeState := p.state()
 	active, err := p.start()
 	if err != nil {
 		return err
@@ -68,28 +75,124 @@ func runParent(self, cfgPath string) error {
 	}
 	log.Printf("listening on %s; worker %d serving", cfg.Socket, active.pid)
 
+	var (
+		pending      *worker
+		pendingState fileState
+		pendingTimer *time.Timer
+		failedState  fileState
+		failed       bool
+		draining     = map[*worker]bool{}
+		drained      = make(chan *worker)
+		tick         = time.NewTicker(time.Second)
+	)
+	defer tick.Stop()
+
+	reload := func(s fileState) {
+		w, err := p.start()
+		if err != nil {
+			log.Printf("reload: %v; worker %d keeps serving", err, active.pid)
+			failedState, failed = s, true
+			return
+		}
+		log.Printf("reload: started worker %d", w.pid)
+		pending, pendingState, pendingTimer = w, s, time.NewTimer(readyTimeout)
+	}
+	giveUp := func(why string) {
+		log.Printf("reload: worker %d %s; worker %d keeps serving until the files change again", pending.pid, why, active.pid)
+		pending.proc.Kill()
+		pendingTimer.Stop()
+		failedState, failed = pendingState, true
+		pending = nil
+	}
+	stopAll := func() {
+		for _, w := range append([]*worker{active, pending}, keys(draining)...) {
+			if w != nil {
+				w.proc.Signal(syscall.SIGTERM)
+			}
+		}
+	}
+
 	for {
+		var pendingReady, pendingDone <-chan struct{}
+		var pendingTimeout <-chan time.Time
+		if pending != nil {
+			pendingReady, pendingDone, pendingTimeout = pending.ready, pending.done, pendingTimer.C
+		}
 		select {
 		case s := <-sigs:
 			if s == syscall.SIGHUP {
+				if pending == nil {
+					log.Printf("SIGHUP: reloading")
+					reload(p.state())
+				}
 				continue
 			}
 			log.Printf("%s: stopping; workers finish their downloads on their own", s)
-			active.cmd.Process.Signal(syscall.SIGTERM)
+			stopAll()
 			return nil
+		case <-tick.C:
+			if pending == nil {
+				if s := p.state(); s != activeState && !(failed && s == failedState) {
+					reload(s)
+				}
+			}
+		case <-pendingReady:
+			pendingTimer.Stop()
+			old := active
+			active, activeState, pending, failed = pending, pendingState, nil, false
+			old.proc.Signal(syscall.SIGTERM)
+			draining[old] = true
+			go func() { <-old.done; drained <- old }()
+			log.Printf("reload: worker %d serving; worker %d draining", active.pid, old.pid)
+		case <-pendingDone:
+			giveUp(fmt.Sprintf("exited before it was ready (%v)", pending.err))
+		case <-pendingTimeout:
+			giveUp(fmt.Sprintf("%v within %s", errNotReady, readyTimeout))
+		case w := <-drained:
+			delete(draining, w)
+			log.Printf("worker %d finished draining", w.pid)
 		case <-active.done:
+			stopAll()
 			return fmt.Errorf("worker %d exited (%v); stopping so the supervisor starts a fresh server", active.pid, active.err)
 		}
 	}
 }
 
+// fileState is what a reload watches: the config file and where self points.
+type fileState struct {
+	mod  time.Time
+	size int64
+	ino  uint64
+	link string
+}
+
+func (p *parent) state() fileState {
+	var s fileState
+	if st, err := os.Stat(p.cfgPath); err == nil {
+		s.mod, s.size = st.ModTime(), st.Size()
+		if sys, ok := st.Sys().(*syscall.Stat_t); ok {
+			s.ino = uint64(sys.Ino)
+		}
+	}
+	s.link, _ = os.Readlink(p.self) // empty when self isn't a link
+	return s
+}
+
+func keys(m map[*worker]bool) []*worker {
+	ws := make([]*worker, 0, len(m))
+	for w := range m {
+		ws = append(ws, w)
+	}
+	return ws
+}
+
 // spawner starts every worker from one locked OS thread that lives as long as
 // the parent: on Linux, Pdeathsig fires when the starting thread exits, not
 // the process.
-func spawner(reqs chan spawnReq) {
+func spawner(jobs chan func()) {
 	runtime.LockOSThread()
-	for r := range reqs {
-		r.err <- r.cmd.Start()
+	for job := range jobs {
+		job()
 	}
 }
 
@@ -99,20 +202,36 @@ func (p *parent) start() (*worker, error) {
 	if err != nil {
 		return nil, err
 	}
-	cmd := exec.Command(p.self, "-worker", "-config", p.cfgPath)
-	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
-	cmd.ExtraFiles = []*os.File{p.lnFile, w} // fds 3 and 4
-	cmd.Env = append(os.Environ(), parentEnv+"="+strconv.Itoa(os.Getpid()))
-	cmd.SysProcAttr = workerAttr()
-	errc := make(chan error, 1)
-	p.spawn <- spawnReq{cmd, errc}
-	err = <-errc
+	argv := []string{p.self, "-worker", "-config", p.cfgPath}
+	env := append(os.Environ(), parentEnv+"="+strconv.Itoa(os.Getpid()))
+	var pid int
+	done := make(chan error, 1)
+	p.spawn <- func() {
+		var serr error
+		cerr := p.raw.Control(func(lfd uintptr) {
+			pid, serr = syscall.ForkExec(p.path, argv, &syscall.ProcAttr{
+				Env:   env,
+				Files: []uintptr{0, 1, 2, lfd, w.Fd()}, // fds 3 and 4: listener, ready pipe
+				Sys:   workerAttr(),
+			})
+		})
+		if serr == nil {
+			serr = cerr
+		}
+		done <- serr
+	}
+	err = <-done
 	w.Close()
 	if err != nil {
 		r.Close()
 		return nil, err
 	}
-	wk := &worker{pid: cmd.Process.Pid, cmd: cmd, ready: make(chan struct{}), done: make(chan struct{})}
+	proc, err := os.FindProcess(pid)
+	if err != nil {
+		r.Close()
+		return nil, err
+	}
+	wk := &worker{pid: pid, proc: proc, ready: make(chan struct{}), done: make(chan struct{})}
 	go func() {
 		defer r.Close()
 		b := make([]byte, 1)
@@ -121,7 +240,11 @@ func (p *parent) start() (*worker, error) {
 		}
 	}()
 	go func() {
-		wk.err = wk.cmd.Wait()
+		st, err := proc.Wait()
+		if err == nil && !st.Success() {
+			err = errors.New(st.String())
+		}
+		wk.err = err
 		close(wk.done)
 	}()
 	return wk, nil
@@ -139,7 +262,7 @@ func waitReady(w *worker) error {
 	case <-w.done:
 		return fmt.Errorf("worker %d exited before it was ready (%v)", w.pid, w.err)
 	case <-t.C:
-		w.cmd.Process.Kill()
+		w.proc.Kill()
 		<-w.done
 		return fmt.Errorf("worker %d %w within %s", w.pid, errNotReady, readyTimeout)
 	}
