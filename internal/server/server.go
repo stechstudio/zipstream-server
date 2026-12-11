@@ -110,7 +110,11 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) {
 	entries := entriesFor(list, sizes)
 	id := newID()
 	size := zip.PredictSize(entries, list.Comment)
-	s.Store.Put(id, store.Entry{List: list, Sizes: sizes, Size: size, Secret: app.Secret}, s.TTL)
+	if err := s.Store.Put(id, store.Entry{List: list, Sizes: sizes, Size: size, Secret: app.Secret}, s.TTL); err != nil {
+		log.Printf("keep list %s: %v", id, err)
+		refuse(w, &protocol.Error{Status: 500, Code: protocol.CodeServerError, Message: "couldn't keep the list"})
+		return
+	}
 	writeJSON(w, http.StatusCreated, protocol.Reply{ID: id, Size: size, Sizes: sizes})
 }
 

@@ -28,6 +28,7 @@ const (
 	CodeDuplicateName      = "duplicate_name"
 	CodeTooLarge           = "too_large"
 	CodeSizeUnknown        = "size_unknown"
+	CodeServerError        = "server_error"
 	CodeInvalid            = "invalid"
 )
 

@@ -19,7 +19,8 @@ type Entry struct {
 
 // Store hands each entry out once.
 type Store interface {
-	Put(id string, e Entry, ttl time.Duration)
+	// Put fails only when the entry can't be kept (a full disk, say).
+	Put(id string, e Entry, ttl time.Duration) error
 	Take(id string) (Entry, bool)
 }
 
@@ -39,7 +40,7 @@ func NewMemory(now func() time.Time) *Memory {
 	return &Memory{now: now, m: map[string]item{}}
 }
 
-func (s *Memory) Put(id string, e Entry, ttl time.Duration) {
+func (s *Memory) Put(id string, e Entry, ttl time.Duration) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
@@ -49,6 +50,7 @@ func (s *Memory) Put(id string, e Entry, ttl time.Duration) {
 		}
 	}
 	s.m[id] = item{e, now.Add(ttl)}
+	return nil
 }
 
 func (s *Memory) Take(id string) (Entry, bool) {

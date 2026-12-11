@@ -5,12 +5,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -58,9 +60,13 @@ func (r *recorder) wait(t *testing.T) protocol.Callback {
 }
 
 func newServer(t *testing.T, root string) *httptest.Server {
+	return newServerWith(t, root, store.NewMemory(time.Now))
+}
+
+func newServerWith(t *testing.T, root string, st store.Store) *httptest.Server {
 	s := &Server{
 		Apps:     map[string]App{"app1": {Key: "app1", Secret: secret, AllowedRoots: []string{root}}},
-		Store:    store.NewMemory(time.Now),
+		Store:    st,
 		Fetch:    &fetch.Fetcher{Client: http.DefaultClient, Backoff: func(int) time.Duration { return 0 }},
 		Callback: &callback.Sender{Client: http.DefaultClient, Backoff: func(int) time.Duration { return 0 }},
 		TTL:      time.Minute,
@@ -391,5 +397,20 @@ func TestFailedDownloadClosesBeforeCallback(t *testing.T) {
 	case <-called:
 	case <-time.After(2 * time.Second):
 		t.Fatal("callback never sent")
+	}
+}
+
+type failingStore struct{ store.Store }
+
+func (failingStore) Put(string, store.Entry, time.Duration) error { return errors.New("disk full") }
+
+func TestCreateFailsWhenStoreFails(t *testing.T) {
+	hs := newServerWith(t, t.TempDir(), failingStore{})
+	res, body := post(t, hs.URL, map[string]any{
+		"v": 1, "key": "app1", "name": "x.zip",
+		"files": []map[string]any{{"name": "c.txt", "data": []byte("inline")}},
+	}, secret)
+	if res.StatusCode != 500 || !strings.Contains(string(body), "server_error") {
+		t.Fatalf("got %d %s", res.StatusCode, body)
 	}
 }

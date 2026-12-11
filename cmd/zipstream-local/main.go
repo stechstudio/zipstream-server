@@ -50,7 +50,7 @@ func main() {
 	}
 }
 
-func newServer(cfg config.Config, build string) *server.Server {
+func newServer(cfg config.Config, build string) (*server.Server, error) {
 	client := &http.Client{Transport: &http.Transport{
 		Proxy:               http.ProxyFromEnvironment,
 		MaxIdleConns:        256,
@@ -62,16 +62,24 @@ func newServer(cfg config.Config, build string) *server.Server {
 	for _, a := range cfg.Apps {
 		apps[a.Key] = server.App{Key: a.Key, Secret: []byte(a.Secret), AllowedRoots: a.AllowedRoots}
 	}
+	var st store.Store = store.NewMemory(time.Now)
+	if cfg.PendingDir != "" {
+		d, err := store.NewDir(cfg.PendingDir, time.Now)
+		if err != nil {
+			return nil, err
+		}
+		st = d
+	}
 	return &server.Server{
 		Apps:     apps,
-		Store:    store.NewMemory(time.Now),
+		Store:    st,
 		Fetch:    &fetch.Fetcher{Client: client},
 		Callback: &callback.Sender{Client: &http.Client{Timeout: 10 * time.Second}},
 		TTL:      unusedTTL,
 		Prefetch: zip.Prefetch{Depth: cfg.Prefetch.Depth, Budget: int64(cfg.Prefetch.BudgetMB) << 20},
 		Now:      time.Now,
 		Build:    build,
-	}
+	}, nil
 }
 
 // run serves on the socket until ctx ends, then lets downloads in flight
@@ -92,7 +100,11 @@ func run(ctx context.Context, cfg config.Config, build string) error {
 		ln.Close()
 		return err
 	}
-	zs := newServer(cfg, build)
+	zs, err := newServer(cfg, build)
+	if err != nil {
+		ln.Close()
+		return err
+	}
 	srv := &http.Server{Handler: zs.Routes(), ReadHeaderTimeout: 10 * time.Second}
 	errc := make(chan error, 1)
 	go func() { errc <- srv.Serve(ln) }()
