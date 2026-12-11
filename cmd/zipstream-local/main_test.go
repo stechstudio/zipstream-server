@@ -1,15 +1,22 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stechstudio/zipstream-server/internal/config"
+	"github.com/stechstudio/zipstream-server/internal/protocol"
 )
 
 func TestRunServesOnSocket(t *testing.T) {
@@ -52,5 +59,66 @@ func TestRunServesOnSocket(t *testing.T) {
 	}
 	if _, err := client.Get("http://zipstream/health"); err == nil {
 		t.Fatal("still serving after cancel")
+	}
+}
+
+func TestRunWaitsForCallbacks(t *testing.T) {
+	dir, _ := os.MkdirTemp("/tmp", "zs")
+	defer os.RemoveAll(dir)
+	sock := filepath.Join(dir, "z.sock")
+	var landed atomic.Bool
+	cb := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(500 * time.Millisecond)
+		landed.Store(true)
+		w.WriteHeader(204)
+	}))
+	defer cb.Close()
+
+	cfg := config.Config{Socket: sock, SocketMode: "0600", Apps: []config.AppConfig{{Key: "a", Secret: "s"}}}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- run(ctx, cfg, "test") }()
+	client := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", sock)
+	}}}
+	for i := 0; i < 50; i++ {
+		if res, err := client.Get("http://zipstream/health"); err == nil {
+			res.Body.Close()
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	body, _ := json.Marshal(map[string]any{"v": 1, "key": "a", "callback": cb.URL,
+		"files": []map[string]any{{"name": "a.txt", "data": []byte("hi")}}})
+	req, _ := http.NewRequest("POST", "http://zipstream/zips", bytes.NewReader(body))
+	ts := time.Now().Unix()
+	req.Header.Set(protocol.HeaderTimestamp, strconv.FormatInt(ts, 10))
+	req.Header.Set(protocol.HeaderSignature, protocol.Sign([]byte("s"), ts, body))
+	res, err := client.Do(req)
+	if err != nil || res.StatusCode != 201 {
+		t.Fatalf("create: %v", err)
+	}
+	var reply protocol.Reply
+	json.NewDecoder(res.Body).Decode(&reply)
+	res.Body.Close()
+	dl, err := client.Get("http://zipstream/zips/" + reply.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.ReadAll(dl.Body)
+	dl.Body.Close()
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("did not stop")
+	}
+	if !landed.Load() {
+		t.Fatal("run returned before the callback was sent")
 	}
 }
