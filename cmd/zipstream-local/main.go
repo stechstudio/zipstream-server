@@ -79,6 +79,9 @@ func newServer(cfg config.Config, build string) (*server.Server, error) {
 		Prefetch: zip.Prefetch{Depth: cfg.Prefetch.Depth, Budget: int64(cfg.Prefetch.BudgetMB) << 20},
 		Now:      time.Now,
 		Build:    build,
+
+		Started:    time.Now(),
+		ConfigHash: cfg.Hash,
 	}, nil
 }
 

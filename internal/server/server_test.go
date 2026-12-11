@@ -64,6 +64,11 @@ func newServer(t *testing.T, root string) *httptest.Server {
 }
 
 func newServerWith(t *testing.T, root string, st store.Store) *httptest.Server {
+	hs, _ := newServerAndStruct(t, root, st)
+	return hs
+}
+
+func newServerAndStruct(t *testing.T, root string, st store.Store) (*httptest.Server, *Server) {
 	s := &Server{
 		Apps:     map[string]App{"app1": {Key: "app1", Secret: secret, AllowedRoots: []string{root}}},
 		Store:    st,
@@ -76,7 +81,7 @@ func newServerWith(t *testing.T, root string, st store.Store) *httptest.Server {
 	}
 	hs := httptest.NewServer(s.Routes())
 	t.Cleanup(hs.Close)
-	return hs
+	return hs, s
 }
 
 func post(t *testing.T, base string, list any, key []byte) (*http.Response, []byte) {
@@ -412,5 +417,73 @@ func TestCreateFailsWhenStoreFails(t *testing.T) {
 	}, secret)
 	if res.StatusCode != 500 || !strings.Contains(string(body), "server_error") {
 		t.Fatalf("got %d %s", res.StatusCode, body)
+	}
+}
+
+func health(t *testing.T, base string) map[string]any {
+	t.Helper()
+	res, err := http.Get(base + "/health")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	var h map[string]any
+	json.NewDecoder(res.Body).Decode(&h)
+	return h
+}
+
+func TestHealthReportsStateAndActive(t *testing.T) {
+	release := make(chan struct{})
+	src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Range") == "bytes=0-0" {
+			w.Header().Set("Content-Range", "bytes 0-0/5")
+			w.WriteHeader(206)
+			w.Write([]byte("h"))
+			return
+		}
+		<-release
+		w.Write([]byte("hello"))
+	}))
+	t.Cleanup(src.Close)
+	hs, s := newServerAndStruct(t, t.TempDir(), store.NewMemory(time.Now))
+	started := time.Date(2026, 12, 11, 9, 30, 0, 123, time.UTC)
+	s.Started = started
+	s.ConfigHash = "abc123"
+
+	h := health(t, hs.URL)
+	if h["config_hash"] != "abc123" || h["started_at"] != started.Format(time.RFC3339Nano) || h["active"] != float64(0) || h["build"] != "test" {
+		t.Fatalf("idle health %v", h)
+	}
+
+	_, body := post(t, hs.URL, map[string]any{
+		"v": 1, "key": "app1", "name": "x.zip",
+		"files": []map[string]any{{"name": "a", "url": src.URL + "/a"}},
+	}, secret)
+	var reply protocol.Reply
+	json.Unmarshal(body, &reply)
+	done := make(chan struct{})
+	go func() {
+		res, err := http.Get(hs.URL + "/zips/" + reply.ID)
+		if err == nil {
+			io.Copy(io.Discard, res.Body)
+			res.Body.Close()
+		}
+		close(done)
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for health(t, hs.URL)["active"] != float64(1) {
+		if time.Now().After(deadline) {
+			t.Fatalf("active never 1: %v", health(t, hs.URL))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	close(release)
+	<-done
+	deadline = time.Now().Add(5 * time.Second)
+	for health(t, hs.URL)["active"] != float64(0) {
+		if time.Now().After(deadline) {
+			t.Fatalf("active never back to 0: %v", health(t, hs.URL))
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

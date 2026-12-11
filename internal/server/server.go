@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/stechstudio/zipstream-server/internal/callback"
@@ -40,7 +41,13 @@ type Server struct {
 	Now      func() time.Time
 	Build    string
 
+	// Started and ConfigHash are reported by /health, so the app can tell
+	// when a reload has taken effect.
+	Started    time.Time
+	ConfigHash string
+
 	callbacks sync.WaitGroup
+	active    atomic.Int64
 }
 
 // WaitCallbacks waits for callbacks still being sent, or for ctx to end.
@@ -153,6 +160,8 @@ func (s *Server) download(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "not found or expired", http.StatusNotFound)
 		return
 	}
+	s.active.Add(1)
+	defer s.active.Add(-1)
 	h := w.Header()
 	h.Set("Content-Type", "application/zip")
 	h.Set("Content-Disposition", ContentDisposition(e.List.Name))
@@ -205,5 +214,11 @@ func (s *Server) download(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) health(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"versions": []int{protocol.Version}, "build": s.Build})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"versions":    []int{protocol.Version},
+		"build":       s.Build,
+		"started_at":  s.Started.Format(time.RFC3339Nano),
+		"config_hash": s.ConfigHash,
+		"active":      s.active.Load(),
+	})
 }
