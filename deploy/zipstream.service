@@ -1,0 +1,19 @@
+[Unit]
+Description=zipstream-local (zip hand-off server for Laravel)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/zipstream-local -config /etc/zipstream/config.json
+User=forge
+Group=www-data
+RuntimeDirectory=zipstream
+RuntimeDirectoryMode=0750
+Restart=always
+RestartSec=2
+# Give downloads in flight time to finish on restart.
+TimeoutStopSec=30min
+KillSignal=SIGTERM
+
+[Install]
+WantedBy=multi-user.target
