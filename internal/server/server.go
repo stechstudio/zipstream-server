@@ -151,6 +151,11 @@ func (s *Server) download(w http.ResponseWriter, r *http.Request) {
 	cw := &countingWriter{w: w}
 	open := func(ctx context.Context, i int) (io.ReadCloser, error) { return s.Fetch.Open(ctx, e.List.Files[i]) }
 	err := zip.Stream(r.Context(), cw, entriesFor(e.List, e.Sizes), e.List.Comment, open, s.Prefetch)
+	if err == nil {
+		// Push out the last buffered bytes, so the download finishes now rather than
+		// after the callback below.
+		http.NewResponseController(w).Flush()
+	}
 
 	cb := protocol.Callback{ID: id, Status: protocol.StatusCompleted, Bytes: cw.n}
 	switch {

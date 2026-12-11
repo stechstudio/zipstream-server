@@ -300,3 +300,58 @@ func TestHealth(t *testing.T) {
 		t.Fatalf("%d %+v", res.StatusCode, h)
 	}
 }
+
+// The customer's download must finish when the last byte is written, not when the
+// app answers the callback: a slow or down app must never hold a finished zip open.
+func TestDownloadCompletesBeforeCallback(t *testing.T) {
+	release := make(chan struct{})
+	called := make(chan struct{}, 1)
+	cb := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		called <- struct{}{}
+		<-release
+		w.WriteHeader(204)
+	}))
+	t.Cleanup(cb.Close)
+	hs := newServer(t, t.TempDir())
+	t.Cleanup(func() { close(release) }) // runs first, so hs.Close isn't stuck behind the callback
+
+	res, body := post(t, hs.URL, map[string]any{
+		"v": 1, "key": "app1", "name": "small.zip",
+		"files":    []map[string]any{{"name": "a.txt", "data": []byte("tiny")}},
+		"callback": cb.URL,
+	}, secret)
+	if res.StatusCode != 201 {
+		t.Fatalf("create %d %s", res.StatusCode, body)
+	}
+	var reply protocol.Reply
+	json.Unmarshal(body, &reply)
+
+	got := make(chan error, 1)
+	go func() {
+		dl, err := http.Get(hs.URL + "/zips/" + reply.ID)
+		if err != nil {
+			got <- err
+			return
+		}
+		defer dl.Body.Close()
+		b, err := io.ReadAll(dl.Body)
+		if err == nil && int64(len(b)) != reply.Size {
+			err = io.ErrUnexpectedEOF
+		}
+		got <- err
+	}()
+
+	select {
+	case err := <-got:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("download held open while the callback was pending")
+	}
+	select {
+	case <-called:
+	case <-time.After(2 * time.Second):
+		t.Fatal("callback never sent")
+	}
+}
