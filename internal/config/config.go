@@ -2,6 +2,9 @@
 package config
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -17,11 +20,16 @@ type AppConfig struct {
 type Config struct {
 	Socket     string      `json:"socket"`
 	SocketMode string      `json:"socket_mode"`
+	PendingDir string      `json:"pending_dir"` // empty keeps pending lists in memory
 	Apps       []AppConfig `json:"apps"`
 	Prefetch   struct {
 		Depth    int `json:"depth"`
 		BudgetMB int `json:"budget_mb"`
 	} `json:"prefetch"`
+
+	// Hash is the SHA-256 of the file's bytes, so a caller can tell which
+	// config a running server loaded.
+	Hash string `json:"-"`
 }
 
 // Mode parses SocketMode as octal.
@@ -36,12 +44,13 @@ func (c Config) Mode() (os.FileMode, error) {
 // Load reads and checks a config file, filling in defaults.
 func Load(path string) (Config, error) {
 	var c Config
-	f, err := os.Open(path)
+	b, err := os.ReadFile(path)
 	if err != nil {
 		return c, err
 	}
-	defer f.Close()
-	dec := json.NewDecoder(f)
+	sum := sha256.Sum256(b)
+	c.Hash = hex.EncodeToString(sum[:])
+	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&c); err != nil {
 		return c, fmt.Errorf("%s: %w", path, err)

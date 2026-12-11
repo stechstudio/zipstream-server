@@ -1,6 +1,8 @@
 package config
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"strings"
@@ -42,5 +44,27 @@ func TestLoadRejects(t *testing.T) {
 	}
 	if _, err := Load(filepath.Join(t.TempDir(), "missing.json")); err == nil || !strings.Contains(err.Error(), "missing.json") {
 		t.Errorf("missing file: %v", err)
+	}
+}
+
+func TestLoadHashesFileBytes(t *testing.T) {
+	body := `{"apps":[{"key":"a","secret":"s"}]}` + "\n"
+	c, err := Load(write(t, body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256([]byte(body))
+	if c.Hash != hex.EncodeToString(sum[:]) {
+		t.Fatalf("hash %q", c.Hash)
+	}
+}
+
+func TestLoadReadsPendingDir(t *testing.T) {
+	c, err := Load(write(t, `{"pending_dir":"/srv/z/pending","apps":[{"key":"a","secret":"s"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.PendingDir != "/srv/z/pending" {
+		t.Fatalf("pending_dir %q", c.PendingDir)
 	}
 }

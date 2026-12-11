@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -32,7 +33,12 @@ const (
 
 func main() {
 	path := flag.String("config", "/etc/zipstream/config.json", "config file")
+	version := flag.Bool("version", false, "print the build and exit")
 	flag.Parse()
+	if *version {
+		fmt.Println(build)
+		return
+	}
 	cfg, err := config.Load(*path)
 	if err != nil {
 		log.Fatal(err)

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"sync/atomic"
@@ -120,5 +121,19 @@ func TestRunWaitsForCallbacks(t *testing.T) {
 	}
 	if !landed.Load() {
 		t.Fatal("run returned before the callback was sent")
+	}
+}
+
+func TestVersionFlag(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "zl")
+	if out, err := exec.Command("go", "build", "-ldflags", "-X main.build=v9.9.9", "-o", bin, ".").CombinedOutput(); err != nil {
+		t.Fatalf("build: %v\n%s", err, out)
+	}
+	out, err := exec.Command(bin, "-version").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(out) != "v9.9.9\n" {
+		t.Fatalf("got %q", out)
 	}
 }
