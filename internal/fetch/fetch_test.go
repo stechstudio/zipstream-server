@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -185,6 +186,30 @@ func TestOpenPathAndData(t *testing.T) {
 		rc.Close()
 		if string(b) != want {
 			t.Fatalf("got %q", b)
+		}
+	}
+}
+
+func TestErrorsHideQueryString(t *testing.T) {
+	s := httptest.NewServer(http.NotFoundHandler())
+	url := s.URL + "/obj?X-Amz-Signature=sekrit&X-Amz-Credential=AKIA"
+	s.Close()
+	f := newFetcher()
+	file := protocol.File{Name: "a", URL: url}
+	_, perr := f.Sizes(context.Background(), []protocol.File{file})
+	if perr == nil {
+		t.Fatal("expected size error")
+	}
+	_, err := f.Open(context.Background(), file)
+	if err == nil {
+		t.Fatal("expected open error")
+	}
+	for _, msg := range []string{perr.Message, err.Error()} {
+		if strings.Contains(msg, "sekrit") || strings.Contains(msg, "AKIA") {
+			t.Fatalf("query string leaked: %s", msg)
+		}
+		if !strings.Contains(msg, "/obj") {
+			t.Fatalf("path missing from error: %s", msg)
 		}
 	}
 }

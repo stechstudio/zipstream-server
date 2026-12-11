@@ -11,6 +11,7 @@ import (
 	"log"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/stechstudio/zipstream-server/internal/callback"
@@ -38,6 +39,20 @@ type Server struct {
 	Prefetch zip.Prefetch
 	Now      func() time.Time
 	Build    string
+
+	callbacks sync.WaitGroup
+}
+
+// WaitCallbacks waits for callbacks still being sent, or for ctx to end.
+func (s *Server) WaitCallbacks(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() { s.callbacks.Wait(); close(done) }()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (s *Server) Routes() http.Handler {
@@ -152,8 +167,6 @@ func (s *Server) download(w http.ResponseWriter, r *http.Request) {
 	open := func(ctx context.Context, i int) (io.ReadCloser, error) { return s.Fetch.Open(ctx, e.List.Files[i]) }
 	err := zip.Stream(r.Context(), cw, entriesFor(e.List, e.Sizes), e.List.Comment, open, s.Prefetch)
 	if err == nil {
-		// Push out the last buffered bytes, so the download finishes now rather than
-		// after the callback below.
 		http.NewResponseController(w).Flush()
 	}
 
@@ -170,11 +183,17 @@ func (s *Server) download(w http.ResponseWriter, r *http.Request) {
 		log.Printf("zip %s: %v", id, err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	if cerr := s.Callback.Send(ctx, e.List.Callback, e.Secret, cb); cerr != nil {
-		log.Printf("zip %s: %v", id, cerr)
-	}
+	// Send the callback on its own, so neither a finished nor a failed download
+	// waits on the app. run waits for these during shutdown.
+	s.callbacks.Add(1)
+	go func() {
+		defer s.callbacks.Done()
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if cerr := s.Callback.Send(ctx, e.List.Callback, e.Secret, cb); cerr != nil {
+			log.Printf("zip %s: %v", id, cerr)
+		}
+	}()
 	if err != nil {
 		// Headers are gone; a cut-off body is how the customer learns it failed.
 		panic(http.ErrAbortHandler)

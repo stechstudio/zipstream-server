@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -40,17 +41,32 @@ func (f *Fetcher) backoff(attempt int) time.Duration {
 	return time.Duration(200<<attempt) * time.Millisecond
 }
 
-func (f *Fetcher) get(ctx context.Context, url string, rangeHeader string) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+func (f *Fetcher) get(ctx context.Context, src string, rangeHeader string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, src, nil)
 	if err != nil {
-		return nil, err
+		return nil, errors.New("bad source url")
 	}
 	// Ask for raw bytes; this also stops net/http from decompressing.
 	req.Header.Set("Accept-Encoding", "identity")
 	if rangeHeader != "" {
 		req.Header.Set("Range", rangeHeader)
 	}
-	return f.Client.Do(req)
+	res, err := f.Client.Do(req)
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		// A presigned URL's query holds its signature: keep it out of logs and callbacks.
+		ue.URL = withoutQuery(ue.URL)
+	}
+	return res, err
+}
+
+func withoutQuery(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "(source url)"
+	}
+	u.RawQuery, u.Fragment, u.User = "", "", nil
+	return u.String()
 }
 
 // Sizes returns every file's size, looking up the ones the list left out.

@@ -86,7 +86,8 @@ func run(ctx context.Context, cfg config.Config, build string) error {
 		ln.Close()
 		return err
 	}
-	srv := &http.Server{Handler: newServer(cfg, build).Routes(), ReadHeaderTimeout: 10 * time.Second}
+	zs := newServer(cfg, build)
+	srv := &http.Server{Handler: zs.Routes(), ReadHeaderTimeout: 10 * time.Second}
 	errc := make(chan error, 1)
 	go func() { errc <- srv.Serve(ln) }()
 	log.Printf("zipstream-local %s listening on %s (%d apps)", build, cfg.Socket, len(cfg.Apps))
@@ -99,5 +100,8 @@ func run(ctx context.Context, cfg config.Config, build string) error {
 	log.Printf("shutting down; waiting up to %s for downloads in flight", drainDeadline)
 	sctx, cancel := context.WithTimeout(context.Background(), drainDeadline)
 	defer cancel()
-	return srv.Shutdown(sctx)
+	if err := srv.Shutdown(sctx); err != nil {
+		return err
+	}
+	return zs.WaitCallbacks(sctx)
 }

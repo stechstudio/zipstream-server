@@ -355,3 +355,41 @@ func TestDownloadCompletesBeforeCallback(t *testing.T) {
 		t.Fatal("callback never sent")
 	}
 }
+
+func TestFailedDownloadClosesBeforeCallback(t *testing.T) {
+	release := make(chan struct{})
+	called := make(chan struct{}, 1)
+	cb := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		called <- struct{}{}
+		<-release
+		w.WriteHeader(204)
+	}))
+	t.Cleanup(cb.Close)
+	src := sources(t)
+	hs := newServer(t, t.TempDir())
+	t.Cleanup(func() { close(release) })
+
+	_, body := post(t, hs.URL, map[string]any{"v": 1, "key": "app1", "callback": cb.URL,
+		"files": []map[string]any{{"name": "b", "url": src.URL + "/gone", "size": 5}}}, secret)
+	var reply protocol.Reply
+	json.Unmarshal(body, &reply)
+
+	got := make(chan struct{})
+	go func() {
+		defer close(got)
+		if dl, err := http.Get(hs.URL + "/zips/" + reply.ID); err == nil {
+			io.ReadAll(dl.Body)
+			dl.Body.Close()
+		}
+	}()
+	select {
+	case <-got:
+	case <-time.After(2 * time.Second):
+		t.Fatal("failed download held open while the callback was pending")
+	}
+	select {
+	case <-called:
+	case <-time.After(2 * time.Second):
+		t.Fatal("callback never sent")
+	}
+}
