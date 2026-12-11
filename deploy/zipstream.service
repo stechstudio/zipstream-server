@@ -1,19 +1,21 @@
 [Unit]
-Description=zipstream-local (zip hand-off server for Laravel)
+Description=zipstream-server for one Laravel app (zip hand-off)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
-ExecStart=/usr/local/bin/zipstream-local -config /etc/zipstream/config.json
+# Run as the site user, from the app's folder.
 User=forge
 Group=www-data
-RuntimeDirectory=zipstream
-RuntimeDirectoryMode=0750
+WorkingDirectory=/home/forge/example.com
+ExecStart=/usr/bin/php artisan zipstream:serve
 Restart=always
 RestartSec=2
-# Give downloads in flight time to finish on restart.
-TimeoutStopSec=30min
+# Stop only the parent: it tells the workers to finish their downloads and
+# exits at once. The default (control-group) would kill the workers too.
+KillMode=process
 KillSignal=SIGTERM
+TimeoutStopSec=10
 
 [Install]
 WantedBy=multi-user.target

@@ -16,9 +16,28 @@ If the server isn't running, the package streams the zip with PHP as before.
 4. nginx hands the request to the server, which streams the zip.
 5. When the download ends, the server POSTs a signed callback, and the package fires `ZipHandoffComplete`.
 
-## Install
+## From Laravel
 
-One server runs per box and serves every Laravel app on it.
+Let the package install and run the server. Each app gets its own server, set up from the app's own config:
+
+```sh
+php artisan zipstream:install   # download, verify, and print the nginx block
+php artisan zipstream:serve     # the daemon command, for Ploi, Forge, supervisor or systemd
+```
+
+The package's [README](https://github.com/stechstudio/laravel-zipstream#hand-off-downloads-to-zipstream-server) has the full steps, including deploys and upgrades. [`deploy/zipstream.service`](deploy/zipstream.service) is a systemd unit for `zipstream:serve`.
+
+## Reloads and restarts
+
+The server runs as a parent process that holds the socket, and a worker that serves it. The parent starts a new worker when `config.json` changes, when the binary it was started from changes (it follows a symlink such as `bin/current`), or on `SIGHUP`. Once the new worker is ready, the old one stops taking downloads and finishes the ones it is streaming, for up to 30 minutes. If the new worker fails to start, the old one keeps serving.
+
+On `SIGTERM` the parent tells its workers to finish up and exits at once, so a restart never waits on downloads, and none are cut off. Under systemd this needs `KillMode=process`; otherwise systemd kills the workers too.
+
+`GET /health` over the socket reports the build, when the worker started, the hash of its config, and the downloads in progress.
+
+## Manual install
+
+Without the Laravel package's commands, one server can serve every app on a box.
 
 **1. Install the binary** from the [latest release](../../releases):
 
@@ -35,6 +54,7 @@ Check it against `checksums.txt` on the release page.
 {
   "socket": "/run/zipstream/zipstream.sock",
   "socket_mode": "0660",
+  "pending_dir": "/var/lib/zipstream/pending",
   "apps": [
     {
       "key": "my-app",
@@ -47,16 +67,17 @@ Check it against `checksums.txt` on the release page.
 
 - `key` and `secret` must match the app's `ZIPSTREAM_HANDOFF_KEY` and `ZIPSTREAM_HANDOFF_SECRET`. Make the secret with `openssl rand -hex 32`, and use a different one per app.
 - `allowed_roots` lists the folders the server may read local files from, for that app only. S3 and URL files don't need it.
+- `pending_dir` keeps download IDs on disk, so an ID made just before a reload still works after it. Without it, IDs live in memory.
 - Make the file readable only by the server's user: `chmod 600`.
 
-**3. Run it with systemd** using [`deploy/zipstream.service`](deploy/zipstream.service):
+**3. Run it with systemd.** Start from [`deploy/zipstream.service`](deploy/zipstream.service), and replace its `WorkingDirectory` and `ExecStart` lines with:
 
-```sh
-sudo cp deploy/zipstream.service /etc/systemd/system/
-sudo systemctl enable --now zipstream
+```ini
+ExecStart=/usr/local/bin/zipstream-local -config /etc/zipstream/config.json
+RuntimeDirectory=zipstream
 ```
 
-Set `User` and `Group` so PHP-FPM's user can reach the socket. The unit runs as `forge` with group `www-data`, and the socket is mode `0660`. A restart lets downloads in flight finish for up to 30 minutes.
+Set `User` and `Group` so PHP-FPM's user can reach the socket, for example `forge` with group `www-data` and socket mode `0660`. Keep `KillMode=process`.
 
 **4. Add the nginx block** from [`deploy/nginx.conf`](deploy/nginx.conf) to each site's `server { }` block, then reload nginx:
 
@@ -71,7 +92,7 @@ location /_zipstream/ {
 
 Without this block, customers get empty downloads. `internal` stops anyone from requesting the location directly.
 
-**5. Check the whole path** from the app:
+**5. Check the whole path** from the app, with `ZIPSTREAM_HANDOFF_SOCKET=/run/zipstream/zipstream.sock` in its `.env`:
 
 ```sh
 php artisan zipstream:handoff-check
