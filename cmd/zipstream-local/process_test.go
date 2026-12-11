@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -58,18 +59,19 @@ func binary(t *testing.T, name string) string {
 const bigSize = 8 << 20
 
 type rig struct {
-	t      *testing.T
-	dir    string // short, for the socket
-	sock   string
-	cfg    string
-	root   string
-	big    []byte
-	secret string
-	cmd    *exec.Cmd
-	log    *logFile
-	exited chan struct{}
-	err    error
-	client *http.Client
+	t        *testing.T
+	dir      string // short, for the socket
+	sock     string
+	cfg      string
+	root     string
+	big      []byte
+	secret   string
+	cmd      *exec.Cmd
+	log      *logFile
+	exited   chan struct{}
+	err      error
+	client   *http.Client
+	callback string // the callback URL zips are created with, if any
 }
 
 // logFile is where the parent and its workers write. A file, not a pipe:
@@ -130,8 +132,14 @@ func (r *rig) start(path string) {
 		r.t.Fatal(err)
 	}
 	r.log = &logFile{f}
+	r.startWithOutput(path, f)
+}
+
+// startWithOutput runs the parent writing to out, and waits for health.
+func (r *rig) startWithOutput(path string, out *os.File) {
+	r.t.Helper()
 	r.cmd = exec.Command(path, "-config", r.cfg)
-	r.cmd.Stdout, r.cmd.Stderr = f, f
+	r.cmd.Stdout, r.cmd.Stderr = out, out
 	r.exited = make(chan struct{})
 	if err := r.cmd.Start(); err != nil {
 		r.t.Fatal(err)
@@ -183,7 +191,7 @@ func (r *rig) mustHealth() healthReply {
 
 // create hands off a one-file zip of the big file and returns its id.
 func (r *rig) create(secret string) (string, error) {
-	body, _ := json.Marshal(map[string]any{"v": 1, "key": "app1", "name": "big.zip",
+	body, _ := json.Marshal(map[string]any{"v": 1, "key": "app1", "name": "big.zip", "callback": r.callback,
 		"files": []map[string]any{{"name": "big.bin", "path": filepath.Join(r.root, "big.bin")}}})
 	req, _ := http.NewRequest("POST", "http://z/zips", bytes.NewReader(body))
 	ts := time.Now().Unix()
@@ -355,6 +363,45 @@ func TestParentStopLeavesDownloadRunning(t *testing.T) {
 		t.Fatal("worker died on a repeated SIGTERM")
 	}
 	r.finish(d)
+	r.waitGone(worker)
+}
+
+// Supervisor closes its end of the log pipe once the parent exits. A
+// draining worker must not die writing its log there, before the callback.
+func TestDrainingWorkerSurvivesAClosedLogPipe(t *testing.T) {
+	r := newRig(t)
+	callbacks := make(chan protocol.Callback, 1)
+	app := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		var cb protocol.Callback
+		json.NewDecoder(req.Body).Decode(&cb)
+		callbacks <- cb
+	}))
+	defer app.Close()
+	r.callback = app.URL
+
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.startWithOutput(binary(t, "vtest"), pw)
+	pw.Close()
+	go io.Copy(io.Discard, pr)
+	worker := r.mustHealth().PID
+	d := r.startDownload(r.mustCreate())
+
+	r.cmd.Process.Signal(syscall.SIGTERM)
+	r.waitExit(time.Second)
+	pr.Close()
+	r.finish(d)
+
+	select {
+	case cb := <-callbacks:
+		if cb.Status != protocol.StatusCompleted {
+			t.Fatalf("callback status %q", cb.Status)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no callback: the worker died writing to the closed log pipe")
+	}
 	r.waitGone(worker)
 }
 

@@ -11,6 +11,8 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/stechstudio/zipstream-server/internal/callback"
@@ -38,6 +40,10 @@ func main() {
 		fmt.Println(build)
 		return
 	}
+	// A daemon manager such as supervisor closes its end of our log pipe when
+	// the parent exits, while workers may still be draining. Writing a log
+	// line there must fail quietly, not kill a worker before its callbacks.
+	signal.Ignore(syscall.SIGPIPE)
 	var err error
 	if *worker {
 		log.SetPrefix(fmt.Sprintf("[worker %d %s] ", os.Getpid(), build))
