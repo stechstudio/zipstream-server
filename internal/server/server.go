@@ -10,6 +10,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"os"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -220,5 +221,6 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 		"started_at":  s.Started.Format(time.RFC3339Nano),
 		"config_hash": s.ConfigHash,
 		"active":      s.active.Load(),
+		"pid":         os.Getpid(),
 	})
 }

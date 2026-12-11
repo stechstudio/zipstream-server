@@ -20,6 +20,15 @@ import (
 	"github.com/stechstudio/zipstream-server/internal/protocol"
 )
 
+// run is listen and serve in one process, as a worker does once its parent listens.
+func run(ctx context.Context, cfg config.Config, build string) error {
+	ln, err := listen(cfg)
+	if err != nil {
+		return err
+	}
+	return serve(ctx, cfg, build, ln, func() {})
+}
+
 func TestRunServesOnSocket(t *testing.T) {
 	dir, _ := os.MkdirTemp("/tmp", "zs") // short path: macOS caps socket paths at 104 bytes
 	defer os.RemoveAll(dir)

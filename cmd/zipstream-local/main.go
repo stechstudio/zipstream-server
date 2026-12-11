@@ -11,8 +11,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/signal"
-	"syscall"
 	"time"
 
 	"github.com/stechstudio/zipstream-server/internal/callback"
@@ -34,18 +32,21 @@ const (
 func main() {
 	path := flag.String("config", "/etc/zipstream/config.json", "config file")
 	version := flag.Bool("version", false, "print the build and exit")
+	worker := flag.Bool("worker", false, "internal: serve on fd 3 for a parent process")
 	flag.Parse()
 	if *version {
 		fmt.Println(build)
 		return
 	}
-	cfg, err := config.Load(*path)
-	if err != nil {
-		log.Fatal(err)
+	var err error
+	if *worker {
+		log.SetPrefix(fmt.Sprintf("[worker %d %s] ", os.Getpid(), build))
+		err = runWorker(*path)
+	} else {
+		log.SetPrefix(fmt.Sprintf("[parent %d %s] ", os.Getpid(), build))
+		err = runParent(os.Args[0], *path)
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
-	defer stop()
-	if err := run(ctx, cfg, build); err != nil {
+	if err != nil {
 		log.Fatal(err)
 	}
 }
@@ -85,24 +86,9 @@ func newServer(cfg config.Config, build string) (*server.Server, error) {
 	}, nil
 }
 
-// run serves on the socket until ctx ends, then lets downloads in flight
-// finish for up to drainDeadline.
-func run(ctx context.Context, cfg config.Config, build string) error {
-	mode, err := cfg.Mode()
-	if err != nil {
-		return err
-	}
-	if err := os.Remove(cfg.Socket); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	ln, err := net.Listen("unix", cfg.Socket)
-	if err != nil {
-		return err
-	}
-	if err := os.Chmod(cfg.Socket, mode); err != nil {
-		ln.Close()
-		return err
-	}
+// serve answers on ln until ctx ends, then stops accepting and lets downloads
+// in flight finish for up to drainDeadline. ready is called once serving.
+func serve(ctx context.Context, cfg config.Config, build string, ln net.Listener, ready func()) error {
 	zs, err := newServer(cfg, build)
 	if err != nil {
 		ln.Close()
@@ -111,18 +97,46 @@ func run(ctx context.Context, cfg config.Config, build string) error {
 	srv := &http.Server{Handler: zs.Routes(), ReadHeaderTimeout: 10 * time.Second}
 	errc := make(chan error, 1)
 	go func() { errc <- srv.Serve(ln) }()
-	log.Printf("zipstream-local %s listening on %s (%d apps)", build, cfg.Socket, len(cfg.Apps))
+	log.Printf("serving on %s (%d apps)", cfg.Socket, len(cfg.Apps))
+	ready()
 
 	select {
 	case err := <-errc:
 		return err
 	case <-ctx.Done():
 	}
-	log.Printf("shutting down; waiting up to %s for downloads in flight", drainDeadline)
+	log.Printf("draining; waiting up to %s for downloads in flight", drainDeadline)
 	sctx, cancel := context.WithTimeout(context.Background(), drainDeadline)
 	defer cancel()
 	if err := srv.Shutdown(sctx); err != nil {
 		return err
 	}
-	return zs.WaitCallbacks(sctx)
+	if err := zs.WaitCallbacks(sctx); err != nil {
+		return err
+	}
+	log.Printf("drained")
+	return nil
+}
+
+// listen binds the socket, replacing a stale file a crash left behind.
+func listen(cfg config.Config) (*net.UnixListener, error) {
+	mode, err := cfg.Mode()
+	if err != nil {
+		return nil, err
+	}
+	if err := os.Remove(cfg.Socket); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: cfg.Socket, Net: "unix"})
+	if err != nil {
+		return nil, err
+	}
+	// Workers share this socket and may outlive us, so closing it must leave
+	// the file in place. The next parent removes it as stale.
+	ln.SetUnlinkOnClose(false)
+	if err := os.Chmod(cfg.Socket, mode); err != nil {
+		ln.Close()
+		return nil, err
+	}
+	return ln, nil
 }

@@ -451,7 +451,7 @@ func TestHealthReportsStateAndActive(t *testing.T) {
 	s.ConfigHash = "abc123"
 
 	h := health(t, hs.URL)
-	if h["config_hash"] != "abc123" || h["started_at"] != started.Format(time.RFC3339Nano) || h["active"] != float64(0) || h["build"] != "test" {
+	if h["config_hash"] != "abc123" || h["started_at"] != started.Format(time.RFC3339Nano) || h["active"] != float64(0) || h["build"] != "test" || h["pid"] != float64(os.Getpid()) {
 		t.Fatalf("idle health %v", h)
 	}
 
