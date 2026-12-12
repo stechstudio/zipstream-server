@@ -34,6 +34,7 @@ const (
 	CodeInvalid            = "invalid"
 	CodeTargetTooLarge     = "target_too_large"
 	CodeSaveFailed         = "save_failed"
+	CodeBlockedAddress     = "blocked_address"
 )
 
 // Error is a refusal sent back to the app as {"error": Code, "message": Message}.

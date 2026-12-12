@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stechstudio/zipstream-server/internal/guard"
 	"github.com/stechstudio/zipstream-server/internal/protocol"
 )
 
@@ -211,5 +212,14 @@ func TestErrorsHideQueryString(t *testing.T) {
 		if !strings.Contains(msg, "/obj") {
 			t.Fatalf("path missing from error: %s", msg)
 		}
+	}
+}
+
+func TestBlockedSizeLookupRefused(t *testing.T) {
+	src, _ := serve(t, func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("x")) })
+	f := &Fetcher{Client: &http.Client{Transport: guard.Transport(false)}, Backoff: func(int) time.Duration { return 0 }}
+	_, err := f.Sizes(context.Background(), []protocol.File{{Name: "a", URL: src.URL}})
+	if err == nil || err.Status != 422 || err.Code != protocol.CodeBlockedAddress || !strings.Contains(err.Message, "a: ") {
+		t.Fatalf("got %+v", err)
 	}
 }

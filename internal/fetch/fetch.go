@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/stechstudio/zipstream-server/internal/guard"
 	"github.com/stechstudio/zipstream-server/internal/protocol"
 )
 
@@ -108,6 +109,9 @@ func (f *Fetcher) Sizes(ctx context.Context, files []protocol.File) ([]int64, *p
 
 func (f *Fetcher) urlSize(ctx context.Context, file protocol.File) (int64, *protocol.Error) {
 	res, err := f.get(ctx, file.URL, "bytes=0-0")
+	if errors.Is(err, guard.ErrBlocked) {
+		return 0, &protocol.Error{Status: 422, Code: protocol.CodeBlockedAddress, Message: file.Name + ": " + err.Error()}
+	}
 	if err != nil {
 		return 0, unknown(file, "size lookup failed: %v", err)
 	}

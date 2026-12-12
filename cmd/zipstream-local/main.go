@@ -19,6 +19,7 @@ import (
 	"github.com/stechstudio/zipstream-server/internal/callback"
 	"github.com/stechstudio/zipstream-server/internal/config"
 	"github.com/stechstudio/zipstream-server/internal/fetch"
+	"github.com/stechstudio/zipstream-server/internal/guard"
 	"github.com/stechstudio/zipstream-server/internal/server"
 	"github.com/stechstudio/zipstream-server/internal/store"
 	"github.com/stechstudio/zipstream-server/internal/zip"
@@ -66,6 +67,16 @@ func newServer(cfg config.Config, build string) (*server.Server, error) {
 		IdleConnTimeout:     90 * time.Second,
 		DisableCompression:  true,
 	}}
+	callbacks := &http.Client{Timeout: 10 * time.Second}
+	if cfg.Service() {
+		// Every outgoing connection goes through the private-address check:
+		// files, size lookups, uploads and callbacks.
+		client = &http.Client{Transport: guard.Transport(cfg.AllowPrivateAddresses)}
+		callbacks = &http.Client{Timeout: 10 * time.Second, Transport: guard.Transport(cfg.AllowPrivateAddresses)}
+		if cfg.AllowPrivateAddresses {
+			log.Printf("warning: allow_private_addresses is on, so apps can make this server reach private addresses; use it only for tests")
+		}
+	}
 	apps := map[string]server.App{}
 	for _, a := range cfg.Apps {
 		apps[a.Key] = server.App{Key: a.Key, Secret: []byte(a.Secret), AllowedRoots: a.AllowedRoots}
@@ -82,12 +93,13 @@ func newServer(cfg config.Config, build string) (*server.Server, error) {
 		Apps:     apps,
 		Store:    st,
 		Fetch:    &fetch.Fetcher{Client: client},
-		Callback: &callback.Sender{Client: &http.Client{Timeout: 10 * time.Second}},
+		Callback: &callback.Sender{Client: callbacks},
 		Put:      client,
 		TTL:      unusedTTL,
 		Prefetch: zip.Prefetch{Depth: cfg.Prefetch.Depth, Budget: int64(cfg.Prefetch.BudgetMB) << 20},
 		Now:      time.Now,
 		Build:    build,
+		Service:  cfg.Service(),
 
 		Started:    time.Now(),
 		ConfigHash: cfg.Hash,

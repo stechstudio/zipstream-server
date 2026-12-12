@@ -43,6 +43,9 @@ type Server struct {
 	Prefetch zip.Prefetch
 	Now      func() time.Time
 	Build    string
+	// Service is set when the server runs on its own box: it then refuses
+	// local files and reports less on /health.
+	Service bool
 
 	// Started and ConfigHash are reported by /health, so the app can tell
 	// when a reload has taken effect.
@@ -107,6 +110,10 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) {
 		refuse(w, e)
 		return
 	}
+	if s.Service && usesPaths(list) {
+		refuse(w, &protocol.Error{Status: 422, Code: protocol.CodeBadPath, Message: "this server is in service mode and can't read or write local files"})
+		return
+	}
 	for _, f := range list.Files {
 		if f.Path != "" {
 			if e := fetch.CheckPath(f.Path, app.AllowedRoots); e != nil {
@@ -141,6 +148,20 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, protocol.Reply{ID: id, Size: size, Sizes: sizes})
+}
+
+func usesPaths(list protocol.List) bool {
+	for _, f := range list.Files {
+		if f.Path != "" {
+			return true
+		}
+	}
+	for _, t := range []*protocol.Target{list.Cache, list.Save} {
+		if t != nil && t.Path != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func entriesFor(list protocol.List, sizes []int64) []zip.Entry {
@@ -193,6 +214,13 @@ func finishCache(f *fanout, cs *sink, cw target.Writer, streamErr error) *protoc
 }
 
 func (s *Server) download(w http.ResponseWriter, r *http.Request) {
+	// The GET route also matches HEAD. A HEAD (a download manager, a link
+	// checker) must not use up the one-time ID before the real download.
+	if r.Method == http.MethodHead {
+		w.Header().Set("Allow", http.MethodGet)
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
 	id := r.PathValue("id")
 	e, ok := s.Store.Take(id)
 	if !ok {
@@ -356,6 +384,11 @@ func cacheLog(c *protocol.TargetResult) string {
 }
 
 func (s *Server) health(w http.ResponseWriter, r *http.Request) {
+	if s.Service {
+		// Public on a service box: say only what the app needs to check.
+		writeJSON(w, http.StatusOK, map[string]any{"versions": []int{protocol.Version}, "build": s.Build})
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"versions":    []int{protocol.Version},
 		"build":       s.Build,
