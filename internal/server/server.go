@@ -131,6 +131,10 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) {
 	entries := entriesFor(list, sizes)
 	id := newID()
 	size := zip.PredictSize(entries, list.Comment)
+	if list.Save != nil {
+		s.save(w, r, list, sizes, size, id)
+		return
+	}
 	if err := s.Store.Put(id, store.Entry{List: list, Sizes: sizes, Size: size, Secret: app.Secret}, s.TTL); err != nil {
 		log.Printf("keep list %s: %v", id, err)
 		refuse(w, &protocol.Error{Status: 500, Code: protocol.CodeServerError, Message: "couldn't keep the list"})
@@ -276,6 +280,64 @@ func (s *Server) download(w http.ResponseWriter, r *http.Request) {
 		// Headers are gone; a cut-off body is how the customer learns it failed.
 		panic(http.ErrAbortHandler)
 	}
+}
+
+// save writes the zip to list.Save and replies once it is there. If the app
+// hangs up first, the save is cancelled and nothing appears.
+func (s *Server) save(w http.ResponseWriter, r *http.Request, list protocol.List, sizes []int64, size int64, id string) {
+	if msg := list.Save.TooLarge(size); msg != nil {
+		refuse(w, &protocol.Error{Status: 422, Code: protocol.CodeTargetTooLarge, Message: *msg})
+		return
+	}
+	s.active.Add(1)
+	defer s.active.Add(-1)
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	sw, err := target.Open(ctx, *list.Save, id, size, s.Put)
+	if err != nil {
+		refuse(w, &protocol.Error{Status: 502, Code: protocol.CodeSaveFailed, Message: err.Error()})
+		return
+	}
+	f := newFanout(cancel)
+	ss := f.add(sw, true)
+	// Fail the next write as soon as the app leaves: copying a big local file
+	// doesn't watch the context, and must not end in a rename.
+	stop := context.AfterFunc(r.Context(), func() { f.kill(ss, r.Context().Err()) })
+	defer stop()
+	var cw target.Writer
+	var cs *sink
+	var cache *protocol.TargetResult
+	if list.Cache != nil {
+		if cw, cache = s.openCache(ctx, list.Cache, id, size); cw != nil {
+			cs = f.add(cw, false)
+		}
+	}
+
+	start := time.Now()
+	open := func(ctx context.Context, i int) (io.ReadCloser, error) { return s.Fetch.Open(ctx, list.Files[i]) }
+	err = zip.Stream(ctx, f, entriesFor(list, sizes), list.Comment, open, s.Prefetch)
+	if err == nil && r.Context().Err() != nil {
+		err = r.Context().Err()
+	}
+	if err == nil {
+		err = sw.Commit()
+	} else {
+		sw.Abort()
+	}
+	if cs != nil {
+		if err == nil {
+			cache = finishCache(f, cs, cw, nil)
+		} else {
+			cw.Abort()
+		}
+	}
+	if err != nil {
+		log.Printf("save %s failed after %s: %v", id, time.Since(start), err)
+		refuse(w, &protocol.Error{Status: 502, Code: protocol.CodeSaveFailed, Message: err.Error()})
+		return
+	}
+	log.Printf("save %s completed: %d bytes, %d files in %s%s", id, size, len(list.Files), time.Since(start), cacheLog(cache))
+	writeJSON(w, http.StatusCreated, protocol.Reply{ID: id, Size: size, Sizes: sizes, Cache: cache})
 }
 
 func cacheLog(c *protocol.TargetResult) string {

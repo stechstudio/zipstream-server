@@ -239,3 +239,21 @@ func TestNoCacheFieldWithoutCache(t *testing.T) {
 		t.Fatal("no callback")
 	}
 }
+
+type putRecord struct {
+	header http.Header
+	body   []byte
+}
+
+func putRecorder(t *testing.T, status int) (*httptest.Server, chan putRecord) {
+	got := make(chan putRecord, 4)
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		got <- putRecord{r.Header, b}
+		w.WriteHeader(status)
+	}))
+	t.Cleanup(s.Close)
+	return s, got
+}
+
+func itoa(n int64) string { return strconv.FormatInt(n, 10) }
