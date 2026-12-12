@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -100,7 +101,18 @@ func serve(ctx context.Context, cfg config.Config, build string, ln net.Listener
 		ln.Close()
 		return err
 	}
-	srv := &http.Server{Handler: zs.Routes(), ReadHeaderTimeout: 10 * time.Second}
+	// Count connections so the drain can wait for them by hand. Shutdown would
+	// drop a request whose bytes are still arriving, and nginx would answer 502.
+	var conns sync.WaitGroup
+	srv := &http.Server{Handler: zs.Routes(), ReadHeaderTimeout: 10 * time.Second,
+		ConnState: func(_ net.Conn, st http.ConnState) {
+			switch st {
+			case http.StateNew:
+				conns.Add(1)
+			case http.StateClosed, http.StateHijacked:
+				conns.Done()
+			}
+		}}
 	errc := make(chan error, 1)
 	go func() { errc <- srv.Serve(ln) }()
 	log.Printf("serving on %s (%d apps)", cfg.Socket, len(cfg.Apps))
@@ -114,8 +126,18 @@ func serve(ctx context.Context, cfg config.Config, build string, ln net.Listener
 	log.Printf("draining; waiting up to %s for downloads in flight", drainDeadline)
 	sctx, cancel := context.WithTimeout(context.Background(), drainDeadline)
 	defer cancel()
-	if err := srv.Shutdown(sctx); err != nil {
-		return err
+	// Each open connection answers its current request, then closes. Serve
+	// runs the StateNew hook before it returns, so every connection is counted.
+	srv.SetKeepAlivesEnabled(false)
+	ln.Close()
+	<-errc
+	closed := make(chan struct{})
+	go func() { conns.Wait(); close(closed) }()
+	select {
+	case <-closed:
+	case <-sctx.Done():
+		srv.Close()
+		return sctx.Err()
 	}
 	if err := zs.WaitCallbacks(sctx); err != nil {
 		return err

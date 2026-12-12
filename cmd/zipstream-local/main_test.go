@@ -146,3 +146,46 @@ func TestVersionFlag(t *testing.T) {
 		t.Fatalf("got %q", out)
 	}
 }
+
+// A request that is still arriving when the drain starts must still get its
+// reply: nginx turns a dropped connection into a 502.
+func TestDrainAnswersARequestStillArriving(t *testing.T) {
+	dir, _ := os.MkdirTemp("/tmp", "zs")
+	defer os.RemoveAll(dir)
+	sock := filepath.Join(dir, "z.sock")
+	cfg := config.Config{Socket: sock, SocketMode: "0600", Apps: []config.AppConfig{{Key: "a", Secret: "s"}}}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- run(ctx, cfg, "test") }()
+
+	var conn net.Conn
+	var err error
+	for i := 0; i < 50; i++ {
+		if conn, err = net.Dial("unix", sock); err == nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.Write([]byte("GET /health HTTP/1.1\r\nHost: zipstream\r\n"))
+	time.Sleep(100 * time.Millisecond)
+	cancel()
+	time.Sleep(100 * time.Millisecond)
+	conn.Write([]byte("\r\n"))
+	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	reply, _ := io.ReadAll(conn)
+	if !bytes.HasPrefix(reply, []byte("HTTP/1.1 200")) {
+		t.Fatalf("got %q", reply)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("did not stop")
+	}
+}
