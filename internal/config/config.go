@@ -18,8 +18,16 @@ type AppConfig struct {
 }
 
 type Config struct {
-	Socket     string      `json:"socket"`
-	SocketMode string      `json:"socket_mode"`
+	Socket     string `json:"socket"`
+	SocketMode string `json:"socket_mode"`
+	// Listen is a TCP host:port. Setting it instead of Socket puts the server
+	// in service mode: on its own box behind a proxy, with no local files and
+	// no outgoing connections to private addresses.
+	Listen string `json:"listen"`
+	// AllowPrivateAddresses turns the private-address check off. For tests
+	// and local development only.
+	AllowPrivateAddresses bool `json:"allow_private_addresses"`
+
 	PendingDir string      `json:"pending_dir"` // empty keeps pending lists in memory
 	Apps       []AppConfig `json:"apps"`
 	Prefetch   struct {
@@ -30,6 +38,17 @@ type Config struct {
 	// Hash is the SHA-256 of the file's bytes, so a caller can tell which
 	// config a running server loaded.
 	Hash string `json:"-"`
+}
+
+// Service reports whether the server runs in service mode.
+func (c Config) Service() bool { return c.Listen != "" }
+
+// Address is where the server listens: the TCP address or the socket path.
+func (c Config) Address() string {
+	if c.Service() {
+		return c.Listen
+	}
+	return c.Socket
 }
 
 // Mode parses SocketMode as octal.
@@ -55,20 +74,25 @@ func Load(path string) (Config, error) {
 	if err := dec.Decode(&c); err != nil {
 		return c, fmt.Errorf("%s: %w", path, err)
 	}
-	if c.Socket == "" {
-		c.Socket = "/run/zipstream/zipstream.sock"
+	if c.Socket != "" && c.Listen != "" {
+		return c, fmt.Errorf("%s: set socket or listen, not both", path)
 	}
-	if c.SocketMode == "" {
-		c.SocketMode = "0660"
+	if !c.Service() {
+		if c.Socket == "" {
+			c.Socket = "/run/zipstream/zipstream.sock"
+		}
+		if c.SocketMode == "" {
+			c.SocketMode = "0660"
+		}
+		if _, err := c.Mode(); err != nil {
+			return c, fmt.Errorf("%s: %w", path, err)
+		}
 	}
 	if c.Prefetch.Depth == 0 {
 		c.Prefetch.Depth = 16
 	}
 	if c.Prefetch.BudgetMB == 0 {
 		c.Prefetch.BudgetMB = 8
-	}
-	if _, err := c.Mode(); err != nil {
-		return c, fmt.Errorf("%s: %w", path, err)
 	}
 	if len(c.Apps) == 0 {
 		return c, fmt.Errorf("%s: no apps configured", path)
@@ -80,6 +104,9 @@ func Load(path string) (Config, error) {
 		}
 		if seen[a.Key] {
 			return c, fmt.Errorf("%s: app key %q appears twice", path, a.Key)
+		}
+		if c.Service() && len(a.AllowedRoots) > 0 {
+			return c, fmt.Errorf("%s: app %q has allowed_roots, but a server with listen set reads no local files", path, a.Key)
 		}
 		seen[a.Key] = true
 	}

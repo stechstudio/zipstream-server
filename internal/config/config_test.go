@@ -68,3 +68,47 @@ func TestLoadReadsPendingDir(t *testing.T) {
 		t.Fatalf("pending_dir %q", c.PendingDir)
 	}
 }
+
+func TestListenSelectsServiceMode(t *testing.T) {
+	c, err := Load(write(t, `{"listen":"127.0.0.1:8090","apps":[{"key":"a","secret":"s"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.Service() || c.Socket != "" || c.Address() != "127.0.0.1:8090" {
+		t.Fatalf("service %v socket %q address %q", c.Service(), c.Socket, c.Address())
+	}
+}
+
+func TestSocketAndListenRefused(t *testing.T) {
+	_, err := Load(write(t, `{"socket":"/x.sock","listen":"127.0.0.1:8090","apps":[{"key":"a","secret":"s"}]}`))
+	if err == nil || !strings.Contains(err.Error(), "socket") || !strings.Contains(err.Error(), "listen") {
+		t.Fatalf("err %v", err)
+	}
+}
+
+func TestServiceModeRefusesAllowedRoots(t *testing.T) {
+	_, err := Load(write(t, `{"listen":"127.0.0.1:8090","apps":[{"key":"a","secret":"s","allowed_roots":["/srv"]}]}`))
+	if err == nil || !strings.Contains(err.Error(), "allowed_roots") {
+		t.Fatalf("err %v", err)
+	}
+}
+
+func TestNeitherKeepsDefaultSocket(t *testing.T) {
+	c, err := Load(write(t, `{"apps":[{"key":"a","secret":"s"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Service() || c.Socket != "/run/zipstream/zipstream.sock" || c.Address() != c.Socket {
+		t.Fatalf("service %v socket %q", c.Service(), c.Socket)
+	}
+}
+
+func TestLoadReadsAllowPrivateAddresses(t *testing.T) {
+	c, err := Load(write(t, `{"listen":"127.0.0.1:8090","allow_private_addresses":true,"apps":[{"key":"a","secret":"s"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.AllowPrivateAddresses {
+		t.Fatal("allow_private_addresses not read")
+	}
+}
