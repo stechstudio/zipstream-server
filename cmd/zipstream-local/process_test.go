@@ -72,6 +72,7 @@ type rig struct {
 	err      error
 	client   *http.Client
 	callback string // the callback URL zips are created with, if any
+	cache    any    // the cache target zips are created with, if any
 	mode     string // socket_mode in the config; 0600 when empty
 }
 
@@ -196,8 +197,12 @@ func (r *rig) mustHealth() healthReply {
 
 // create hands off a one-file zip of the big file and returns its id.
 func (r *rig) create(secret string) (string, error) {
-	body, _ := json.Marshal(map[string]any{"v": 1, "key": "app1", "name": "big.zip", "callback": r.callback,
-		"files": []map[string]any{{"name": "big.bin", "path": filepath.Join(r.root, "big.bin")}}})
+	list := map[string]any{"v": 1, "key": "app1", "name": "big.zip", "callback": r.callback,
+		"files": []map[string]any{{"name": "big.bin", "path": filepath.Join(r.root, "big.bin")}}}
+	if r.cache != nil {
+		list["cache"] = r.cache
+	}
+	body, _ := json.Marshal(list)
 	req, _ := http.NewRequest("POST", "http://z/zips", bytes.NewReader(body))
 	ts := time.Now().Unix()
 	req.Header.Set(protocol.HeaderTimestamp, strconv.FormatInt(ts, 10))
@@ -368,6 +373,42 @@ func TestParentStopLeavesDownloadRunning(t *testing.T) {
 		t.Fatal("worker died on a repeated SIGTERM")
 	}
 	r.finish(d)
+	r.waitGone(worker)
+}
+
+// A stream still writing a cache after its visitor left is a download in
+// progress: a stopping server must let it finish.
+func TestParentStopFinishesACacheWhoseVisitorLeft(t *testing.T) {
+	release := make(chan struct{})
+	uploaded := make(chan []byte, 1)
+	put := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		<-release
+		b, _ := io.ReadAll(req.Body)
+		uploaded <- b
+	}))
+	defer put.Close()
+	r := newRig(t)
+	r.cache = map[string]any{"url": put.URL + "/big.zip"}
+	r.start(binary(t, "vtest"))
+	worker := r.mustHealth().PID
+	d := r.startDownload(r.mustCreate())
+	d.res.Body.Close()
+
+	r.cmd.Process.Signal(syscall.SIGTERM)
+	if code := r.waitExit(time.Second); code != 0 {
+		t.Fatalf("parent exit %d", code)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if !alive(worker) {
+		t.Fatal("worker exited with the cache unfinished")
+	}
+	close(release)
+	select {
+	case b := <-uploaded:
+		r.checkZip(b, d.res.ContentLength)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the cache upload never finished")
+	}
 	r.waitGone(worker)
 }
 
