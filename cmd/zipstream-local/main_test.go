@@ -72,6 +72,42 @@ func TestRunServesOnSocket(t *testing.T) {
 	}
 }
 
+func TestRunServesOnTCP(t *testing.T) {
+	ln, _ := net.Listen("tcp", "127.0.0.1:0")
+	addr := ln.Addr().String()
+	ln.Close()
+	cfg := config.Config{Listen: addr, Apps: []config.AppConfig{{Key: "a", Secret: "s"}}}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- run(ctx, cfg, "test") }()
+	var res *http.Response
+	var err error
+	for i := 0; i < 50; i++ {
+		if res, err = http.Get("http://" + addr + "/health"); err == nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	var h map[string]any
+	json.NewDecoder(res.Body).Decode(&h)
+	res.Body.Close()
+	if len(h) != 2 || h["build"] != "test" {
+		t.Fatalf("health %v", h)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("did not stop")
+	}
+}
+
 func TestRunWaitsForCallbacks(t *testing.T) {
 	dir, _ := os.MkdirTemp("/tmp", "zs")
 	defer os.RemoveAll(dir)

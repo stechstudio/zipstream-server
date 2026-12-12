@@ -36,6 +36,7 @@ type parent struct {
 	lock    *os.File
 	sock    string
 	sockIno uint64 // the socket file we bound, to notice it go away
+	addr    string // service mode: the TCP address we bound, in place of sock
 }
 
 type worker struct {
@@ -51,20 +52,27 @@ func runParent(self, cfgPath string) error {
 	if err != nil {
 		return err
 	}
-	lock, err := lockSocket(cfg.Socket)
-	if err != nil {
-		return err
+	var lock *os.File
+	if !cfg.Service() {
+		// In service mode the port is the lock: a second bind fails.
+		if lock, err = lockSocket(cfg.Socket); err != nil {
+			return err
+		}
+		clearStaleDraining(cfg.Socket)
 	}
-	clearStaleDraining(cfg.Socket)
 	ln, err := listen(cfg)
 	if err != nil {
 		return err
 	}
-	st, err := os.Stat(cfg.Socket)
-	if err != nil {
-		return err
+	var ino uint64
+	if !cfg.Service() {
+		st, err := os.Stat(cfg.Socket)
+		if err != nil {
+			return err
+		}
+		ino = inode(st)
 	}
-	raw, err := ln.SyscallConn()
+	raw, err := ln.(syscall.Conn).SyscallConn()
 	if err != nil {
 		return err
 	}
@@ -73,7 +81,7 @@ func runParent(self, cfgPath string) error {
 		return err
 	}
 	p := &parent{self: self, path: path, cfgPath: cfgPath, raw: raw, spawn: make(chan func()),
-		lock: lock, sock: cfg.Socket, sockIno: inode(st)}
+		lock: lock, sock: cfg.Socket, sockIno: ino, addr: cfg.Listen}
 	go spawner(p.spawn)
 
 	sigs := make(chan os.Signal, 4)
@@ -89,7 +97,7 @@ func runParent(self, cfgPath string) error {
 	if err := waitReady(active); err != nil {
 		return err
 	}
-	log.Printf("listening on %s; worker %d serving", cfg.Socket, active.pid)
+	log.Printf("listening on %s; worker %d serving", cfg.Address(), active.pid)
 
 	var (
 		pending      *worker
@@ -227,6 +235,9 @@ func lockSocket(sock string) (*os.File, error) {
 // checkSocket fails once the socket file is gone or is another file: nothing
 // can reach us then, and a fresh parent binds a new one.
 func (p *parent) checkSocket() error {
+	if p.addr != "" {
+		return nil
+	}
 	st, err := os.Stat(p.sock)
 	if errors.Is(err, os.ErrNotExist) || (err == nil && inode(st) != p.sockIno) {
 		return fmt.Errorf("socket %s was removed or replaced; stopping so the supervisor starts a fresh server", p.sock)
@@ -240,6 +251,12 @@ func (p *parent) applySocket() error {
 	cfg, err := config.Load(p.cfgPath)
 	if err != nil {
 		return nil // the new worker fails on it too, and the reload reports why
+	}
+	if p.addr != "" || cfg.Listen != "" {
+		if cfg.Listen != p.addr {
+			return fmt.Errorf("the listen address moved from %q to %q; stopping so the supervisor starts a server on the new address", p.addr, cfg.Listen)
+		}
+		return nil
 	}
 	if cfg.Socket != p.sock {
 		return fmt.Errorf("the socket moved from %s to %s; stopping so the supervisor starts a server on the new path", p.sock, cfg.Socket)

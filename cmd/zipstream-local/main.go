@@ -128,7 +128,7 @@ func serve(ctx context.Context, cfg config.Config, build string, ln net.Listener
 		}}
 	errc := make(chan error, 1)
 	go func() { errc <- srv.Serve(ln) }()
-	log.Printf("serving on %s (%d apps)", cfg.Socket, len(cfg.Apps))
+	log.Printf("serving on %s (%d apps)", cfg.Address(), len(cfg.Apps))
 	ready()
 
 	select {
@@ -137,7 +137,11 @@ func serve(ctx context.Context, cfg config.Config, build string, ln net.Listener
 	case <-ctx.Done():
 	}
 	log.Printf("draining; waiting up to %s for downloads in flight", drainDeadline)
-	defer reportDraining(cfg.Socket, zs.Active)()
+	if !cfg.Service() {
+		// Draining files are for the app's zipstream:status, which only runs
+		// beside a local server. A service box's log shows the drain.
+		defer reportDraining(cfg.Socket, zs.Active)()
+	}
 	sctx, cancel := context.WithTimeout(context.Background(), drainDeadline)
 	defer cancel()
 	// Each open connection answers its current request, then closes. Serve
@@ -160,8 +164,31 @@ func serve(ctx context.Context, cfg config.Config, build string, ln net.Listener
 	return nil
 }
 
-// listen binds the socket, replacing a stale file a crash left behind.
-func listen(cfg config.Config) (*net.UnixListener, error) {
+// bindRetry is how long a parent waits for a TCP port that a dying parent's
+// workers still hold: they let it go once they notice and start draining.
+const bindRetry = 5 * time.Second
+
+// listen binds the server's address: a TCP port in service mode, else the socket.
+func listen(cfg config.Config) (net.Listener, error) {
+	if cfg.Service() {
+		return listenTCP(cfg.Listen)
+	}
+	return listenUnix(cfg)
+}
+
+func listenTCP(addr string) (net.Listener, error) {
+	deadline := time.Now().Add(bindRetry)
+	for {
+		ln, err := net.Listen("tcp", addr)
+		if err == nil || !errors.Is(err, syscall.EADDRINUSE) || time.Now().After(deadline) {
+			return ln, err
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
+// listenUnix binds the socket, replacing a stale file a crash left behind.
+func listenUnix(cfg config.Config) (*net.UnixListener, error) {
 	mode, err := cfg.Mode()
 	if err != nil {
 		return nil, err

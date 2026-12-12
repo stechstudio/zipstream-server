@@ -74,6 +74,8 @@ type rig struct {
 	callback string // the callback URL zips are created with, if any
 	cache    any    // the cache target zips are created with, if any
 	mode     string // socket_mode in the config; 0600 when empty
+	listen   string // service mode: the TCP address, in place of the socket
+	src      string // service mode: a URL serving the big file
 }
 
 // logFile is where the parent and its workers write. A file, not a pipe:
@@ -121,10 +123,15 @@ func (r *rig) writeConfig(secret string) {
 	if mode == "" {
 		mode = "0600"
 	}
-	b, _ := json.Marshal(map[string]any{
+	cfg := map[string]any{
 		"socket": r.sock, "socket_mode": mode, "pending_dir": filepath.Join(r.dir, "pending"),
 		"apps": []map[string]any{{"key": "app1", "secret": secret, "allowed_roots": []string{r.root}}},
-	})
+	}
+	if r.listen != "" {
+		cfg = map[string]any{"listen": r.listen, "allow_private_addresses": true, "pending_dir": filepath.Join(r.dir, "pending"),
+			"apps": []map[string]any{{"key": "app1", "secret": secret}}}
+	}
+	b, _ := json.Marshal(cfg)
 	tmp := r.cfg + ".tmp"
 	os.WriteFile(tmp, b, 0o600)
 	os.Rename(tmp, r.cfg)
@@ -199,6 +206,9 @@ func (r *rig) mustHealth() healthReply {
 func (r *rig) create(secret string) (string, error) {
 	list := map[string]any{"v": 1, "key": "app1", "name": "big.zip", "callback": r.callback,
 		"files": []map[string]any{{"name": "big.bin", "path": filepath.Join(r.root, "big.bin")}}}
+	if r.src != "" {
+		list["files"] = []map[string]any{{"name": "big.bin", "url": r.src}}
+	}
 	if r.cache != nil {
 		list["cache"] = r.cache
 	}
@@ -818,4 +828,113 @@ func TestParentClearsStaleDrainingFiles(t *testing.T) {
 	if _, err := os.Stat(stale); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("stale draining file kept: %v", err)
 	}
+}
+
+// newServiceRig is a rig in service mode: the server listens on a TCP port and
+// reads the big file from a URL.
+func newServiceRig(t *testing.T) *rig {
+	t.Helper()
+	r := newRig(t)
+	r.listen = freePort(t)
+	src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		http.ServeContent(w, req, "big.bin", time.Time{}, bytes.NewReader(r.big))
+	}))
+	t.Cleanup(src.Close)
+	r.src = src.URL
+	r.writeConfig(r.secret)
+	r.client = &http.Client{Transport: &http.Transport{
+		DisableKeepAlives: true,
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "tcp", r.listen)
+		},
+	}}
+	return r
+}
+
+func freePort(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	return ln.Addr().String()
+}
+
+// waitBuild waits for health to report build, the only way to tell workers
+// apart in service mode, whose /health leaves out the pid.
+func (r *rig) waitBuild(build string) {
+	r.t.Helper()
+	r.waitFor("build "+build, func() bool { h, err := r.health(); return err == nil && h.Build == build })
+}
+
+func TestServiceReloadKeepsDownload(t *testing.T) {
+	r := newServiceRig(t)
+	r.start(r.link(binary(t, "vtest")))
+	if h := r.mustHealth(); h.Build != "vtest" || h.PID != 0 {
+		t.Fatalf("health %+v", h)
+	}
+	d := r.startDownload(r.mustCreate())
+	id := r.mustCreate() // handed out by the old worker
+	r.link(binary(t, "vnext"))
+	r.waitBuild("vnext")
+	res, err := r.client.Get("http://z/zips/" + id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := io.ReadAll(res.Body)
+	res.Body.Close()
+	if err != nil || res.StatusCode != 200 {
+		t.Fatalf("old link: %d %v", res.StatusCode, err)
+	}
+	r.checkZip(b, res.ContentLength)
+	r.finish(d)
+}
+
+func TestSecondParentRefusesThePort(t *testing.T) {
+	r := newServiceRig(t)
+	bin := binary(t, "vtest")
+	r.start(bin)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, bin, "-config", r.cfg).CombinedOutput()
+	var ee *exec.ExitError
+	if !errors.As(err, &ee) || ee.ExitCode() != 1 {
+		t.Fatalf("second parent: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "address already in use") {
+		t.Fatalf("output:\n%s", out)
+	}
+	r.mustHealth()
+}
+
+// A parent killed outright leaves its worker holding the port until it
+// notices and drains. A new parent started at once must wait for the port,
+// not fail, and the old download must finish.
+func TestParentRebindsWhileOldWorkerReleasesPort(t *testing.T) {
+	r := newServiceRig(t)
+	bin := binary(t, "vtest")
+	r.start(bin)
+	d := r.startDownload(r.mustCreate())
+	r.cmd.Process.Kill()
+	r.waitExit(time.Second)
+	r.start(bin)
+	r.mustHealth()
+	if err := r.fullDownload(r.secret); err != nil {
+		t.Fatal(err)
+	}
+	r.finish(d)
+}
+
+// The port may still be held for a moment by an old parent's workers, which
+// let it go once they start draining. A new parent waits for it.
+func TestParentWaitsForABusyPort(t *testing.T) {
+	r := newServiceRig(t)
+	held, err := net.Listen("tcp", r.listen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.AfterFunc(time.Second, func() { held.Close() })
+	r.start(binary(t, "vtest"))
+	r.mustHealth()
 }
