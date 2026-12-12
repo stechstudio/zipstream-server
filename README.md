@@ -16,6 +16,15 @@ If the server isn't running, the package streams the zip with PHP as before.
 4. nginx hands the request to the server, which streams the zip.
 5. When the download ends, the server POSTs a signed callback, and the package fires `ZipHandoffComplete`.
 
+### Cache and save
+
+`cache()` and `saveTo()` work with `handoff()` too. The list then names a target: a local path, or a presigned S3 `PUT` URL that Laravel signs, so the server never holds cloud credentials.
+
+- **Cache:** the server writes a copy while the visitor downloads. If the visitor leaves, it keeps building the zip into the cache alone. The callback says how the cache went.
+- **Save:** the server writes the zip and replies once the file is there. If the app hangs up first, the save is cancelled and nothing is left behind.
+
+A local target is written to `<path>.part-<id>` and renamed when complete, so a half-written zip never sits at the path. S3 only creates the object when the whole upload succeeds.
+
 ## From Laravel
 
 Let the package install and run the server. Each app gets its own server, set up from the app's own config:
@@ -106,6 +115,8 @@ php artisan zipstream:handoff-check
 - A presigned S3 URL dies when the credentials that signed it expire. With EC2 instance-role credentials that can be under an hour. A download still running then fails on the next file.
 - Inline data (`addRaw`) is capped at 1 MB per zip.
 - An unused download ID expires after 60 seconds, and an ID works once.
+- A zip saved or cached to S3 is capped at 5 GB, the most one S3 `PUT` takes. PHP has the same limit. A save over it is refused with `target_too_large`; a cache over it is skipped and the download goes ahead.
+- A cache moves at the visitor's pace. S3 drops an upload that gets no data for about 20 seconds, so a visitor who pauses a big download fails an S3 cache. The download is unaffected, and the next one tries again.
 
 ## Develop
 
