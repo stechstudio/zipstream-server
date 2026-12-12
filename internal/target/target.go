@@ -178,7 +178,18 @@ func send(client *http.Client, req *http.Request) error {
 	return nil
 }
 
-func (p *put) Write(b []byte) (int, error) { return p.pw.Write(b) }
+func (p *put) Write(b []byte) (int, error) {
+	n, err := p.pw.Write(b)
+	if err != nil {
+		// The pipe closes when the upload ends, as when a dial fails and the
+		// transport closes the body. The upload's own error says why.
+		<-p.done
+		if p.err != nil {
+			return n, p.err
+		}
+	}
+	return n, err
+}
 
 func (p *put) Commit() error {
 	p.once.Do(func() { p.pw.Close() })

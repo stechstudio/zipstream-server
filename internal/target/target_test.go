@@ -3,6 +3,7 @@ package target
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -206,4 +207,29 @@ func TestPutErrorHidesQuery(t *testing.T) {
 	if err == nil || strings.Contains(err.Error(), "secret") {
 		t.Errorf("got %v", err)
 	}
+}
+
+type refuseDial struct{}
+
+// Like a transport whose dial fails: it closes the request body and returns the error.
+func (refuseDial) RoundTrip(r *http.Request) (*http.Response, error) {
+	r.Body.Close()
+	return nil, errors.New("blocked address: 10.0.0.5")
+}
+
+// A dial failure closes the pipe under the zip writer; its Write must report
+// why the upload failed, not "read/write on closed pipe".
+func TestPutWriteReportsWhyTheUploadFailed(t *testing.T) {
+	w, err := Open(context.Background(), protocol.Target{URL: "http://10.0.0.5/k"}, "id1", 1<<20, &http.Client{Transport: refuseDial{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var werr error
+	for i := 0; i < 100 && werr == nil; i++ {
+		_, werr = w.Write(make([]byte, 64<<10))
+	}
+	if werr == nil || !strings.Contains(werr.Error(), "blocked address") {
+		t.Fatalf("Write error = %v, want the upload's error", werr)
+	}
+	w.Abort()
 }

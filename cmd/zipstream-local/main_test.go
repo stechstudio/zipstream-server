@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/stechstudio/zipstream-server/internal/config"
+	"github.com/stechstudio/zipstream-server/internal/guard"
 	"github.com/stechstudio/zipstream-server/internal/protocol"
 )
 
@@ -223,5 +225,43 @@ func TestDrainAnswersARequestStillArriving(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("did not stop")
+	}
+}
+
+// Every outgoing client in service mode must refuse private addresses: a file
+// fetch or size lookup, an upload to a cache or save target, and a callback.
+func TestServiceModeGuardsEveryOutgoingClient(t *testing.T) {
+	var hits atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hits.Add(1) }))
+	defer target.Close()
+
+	clients := func(cfg config.Config) map[string]*http.Client {
+		s, err := newServer(cfg, "t")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return map[string]*http.Client{"fetch": s.Fetch.Client, "put": s.Put, "callback": s.Callback.Client}
+	}
+
+	for name, c := range clients(config.Config{Listen: "127.0.0.1:0"}) {
+		res, err := c.Get(target.URL)
+		if err == nil {
+			res.Body.Close()
+		}
+		if !errors.Is(err, guard.ErrBlocked) {
+			t.Errorf("%s client reached loopback in service mode: %v", name, err)
+		}
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("loopback server got %d requests", hits.Load())
+	}
+
+	for name, c := range clients(config.Config{Socket: "/tmp/unused.sock"}) {
+		res, err := c.Get(target.URL)
+		if err != nil {
+			t.Errorf("%s client can't reach loopback in local mode: %v", name, err)
+			continue
+		}
+		res.Body.Close()
 	}
 }
