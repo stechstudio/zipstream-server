@@ -386,7 +386,10 @@ func TestParentStopFinishesACacheWhoseVisitorLeft(t *testing.T) {
 		b, _ := io.ReadAll(req.Body)
 		uploaded <- b
 	}))
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(release) }) }
 	defer put.Close()
+	defer unblock() // a handler still waiting would hold put.Close forever
 	r := newRig(t)
 	r.cache = map[string]any{"url": put.URL + "/big.zip"}
 	r.start(binary(t, "vtest"))
@@ -402,7 +405,7 @@ func TestParentStopFinishesACacheWhoseVisitorLeft(t *testing.T) {
 	if !alive(worker) {
 		t.Fatal("worker exited with the cache unfinished")
 	}
-	close(release)
+	unblock()
 	select {
 	case b := <-uploaded:
 		r.checkZip(b, d.res.ContentLength)
