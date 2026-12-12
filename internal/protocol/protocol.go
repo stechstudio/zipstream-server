@@ -6,6 +6,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net/url"
+	"path/filepath"
 	"strings"
 )
 
@@ -30,6 +32,8 @@ const (
 	CodeSizeUnknown        = "size_unknown"
 	CodeServerError        = "server_error"
 	CodeInvalid            = "invalid"
+	CodeTargetTooLarge     = "target_too_large"
+	CodeSaveFailed         = "save_failed"
 )
 
 // Error is a refusal sent back to the app as {"error": Code, "message": Message}.
@@ -66,21 +70,50 @@ type List struct {
 	Files       []File   `json:"files"`
 	Directories []string `json:"directories"`
 	Callback    string   `json:"callback"`
+	// Cache gets a copy of a download; Save gets the zip instead of a visitor.
+	Cache *Target `json:"cache,omitempty"`
+	Save  *Target `json:"save,omitempty"`
+}
+
+// Target is where the server writes a zip: exactly one of Path (a local file)
+// or URL (an HTTP PUT, sent with exactly Headers and a Content-Length).
+type Target struct {
+	Path    string            `json:"path,omitempty"`
+	URL     string            `json:"url,omitempty"`
+	Headers map[string]string `json:"headers,omitempty"`
+	MaxSize *int64            `json:"max_size,omitempty"`
+}
+
+// TooLarge says why a zip of size bytes doesn't fit the target, or nil.
+func (t Target) TooLarge(size int64) *string {
+	if t.MaxSize == nil || size <= *t.MaxSize {
+		return nil
+	}
+	msg := fmt.Sprintf("zip is %d bytes; the target allows %d", size, *t.MaxSize)
+	return &msg
+}
+
+// TargetResult reports how writing a cache went: completed or failed.
+type TargetResult struct {
+	Status string  `json:"status"`
+	Error  *string `json:"error"`
 }
 
 // Reply answers a successful POST /zips. Sizes follow the list's file order.
 type Reply struct {
-	ID    string  `json:"id"`
-	Size  int64   `json:"size"`
-	Sizes []int64 `json:"sizes"`
+	ID    string        `json:"id"`
+	Size  int64         `json:"size"`
+	Sizes []int64       `json:"sizes"`
+	Cache *TargetResult `json:"cache,omitempty"`
 }
 
 // Callback reports how a download ended: completed, failed or cancelled.
 type Callback struct {
-	ID     string  `json:"id"`
-	Status string  `json:"status"`
-	Bytes  int64   `json:"bytes"`
-	Error  *string `json:"error"`
+	ID     string        `json:"id"`
+	Status string        `json:"status"`
+	Bytes  int64         `json:"bytes"`
+	Error  *string       `json:"error"`
+	Cache  *TargetResult `json:"cache,omitempty"`
 }
 
 const (
@@ -162,6 +195,14 @@ func Decode(body []byte) (List, *Error) {
 	if data > MaxData {
 		return List{}, invalid(CodeTooLarge, "inline data is %d bytes; the limit is %d", data, MaxData)
 	}
+	for name, t := range map[string]*Target{"cache": l.Cache, "save": l.Save} {
+		if t == nil {
+			continue
+		}
+		if e := checkTarget(name, t); e != nil {
+			return List{}, e
+		}
+	}
 	for i, d := range l.Directories {
 		if !strings.HasSuffix(d, "/") {
 			d += "/"
@@ -176,4 +217,26 @@ func Decode(body []byte) (List, *Error) {
 		l.Directories[i] = d
 	}
 	return l, nil
+}
+
+func checkTarget(name string, t *Target) *Error {
+	if (t.Path == "") == (t.URL == "") {
+		return invalid(CodeInvalid, "%s: needs exactly one of path or url", name)
+	}
+	if t.Path != "" {
+		if !filepath.IsAbs(t.Path) {
+			return invalid(CodeInvalid, "%s: path must be absolute", name)
+		}
+		t.Path = filepath.Clean(t.Path)
+	}
+	if t.URL != "" {
+		u, err := url.Parse(t.URL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return invalid(CodeInvalid, "%s: url must be http or https", name)
+		}
+	}
+	if t.MaxSize != nil && *t.MaxSize < 0 {
+		return invalid(CodeInvalid, "%s: negative max_size", name)
+	}
+	return nil
 }
