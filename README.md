@@ -38,7 +38,7 @@ The package's [README](https://github.com/stechstudio/laravel-zipstream#hand-off
 
 ## Reloads and restarts
 
-The server runs as a parent process that holds the socket, and a worker that serves it. The parent starts a new worker when `config.json` changes, when the binary it was started from changes (it follows a symlink such as `bin/current`), or on `SIGHUP`. Once the new worker is ready, the old one stops taking downloads and finishes the ones it is streaming, for up to 30 minutes. If the new worker fails to start, the old one keeps serving. A reload applies a new `socket_mode` to the socket. A new `socket` path can't be applied in place, so the parent stops and leaves the restart to the supervisor.
+The server runs as a parent process that holds the socket (or, in service mode, the TCP port), and a worker that serves it. A parent restarted while old workers still hold the port waits up to 5 seconds for it. The parent starts a new worker when `config.json` changes, when the binary it was started from changes (it follows a symlink such as `bin/current`), or on `SIGHUP`. Once the new worker is ready, the old one stops taking downloads and finishes the ones it is streaming, for up to 30 minutes. If the new worker fails to start, the old one keeps serving. A reload applies a new `socket_mode` to the socket. A new `socket` path can't be applied in place, so the parent stops and leaves the restart to the supervisor.
 
 Only one parent can hold a socket: a second one on the same config exits with an error. If the socket file is removed or replaced, the parent stops too.
 
@@ -109,6 +109,37 @@ Without this block, customers get empty downloads. `internal` stops anyone from 
 php artisan zipstream:handoff-check
 ```
 
+## Service mode
+
+For apps that can't change their nginx config, such as apps on Laravel Cloud. The server runs on its own box, and the app redirects the visitor to it instead of using `X-Accel-Redirect`. One service serves many apps, each with its own key and secret.
+
+Set `listen` in place of `socket` and the server is in service mode. In service mode it:
+
+- refuses local files and local cache or save targets, with `bad_path`. It reads only URLs (presigned S3 links from the app) and inline data, and writes only to presigned `PUT` URLs. It holds no cloud credentials.
+- refuses to connect to private addresses: loopback, private networks, link-local (including `169.254.169.254`, EC2's metadata service), carrier-grade NAT, multicast and unspecified addresses. The check runs on the address actually dialled, so a DNS name or a redirect that leads there is refused too. A size lookup that hits one is refused with `blocked_address`. Proxy settings in the environment are ignored, since a proxy would get around the check.
+- answers `GET /health` with only the protocol versions and the build, since it's public.
+
+`allow_private_addresses: true` turns the address check off. It's for tests and local development only, and the server logs a warning when it's on.
+
+### Install on a Ploi-managed box
+
+1. **Create a server in Ploi** with no IAM instance role. In EC2, require IMDSv2 with a hop limit of 1. The address check already blocks the metadata service; this is a second lock.
+2. **Install the binary.** Download `zipstream-local-linux-amd64.gz` (or `-arm64`) and `checksums.txt` from the [latest release](https://github.com/stechstudio/zipstream-server/releases/latest), check the checksum, unzip it to `/opt/zipstream/zipstream-local`, and make it executable.
+3. **Add a user and folders:**
+   ```sh
+   useradd --system --no-create-home --shell /usr/sbin/nologin zipstream
+   mkdir -p /etc/zipstream /var/lib/zipstream/pending
+   chown -R zipstream: /var/lib/zipstream
+   ```
+4. **Write `/etc/zipstream/config.json`** from [`deploy/config-service.example.json`](deploy/config-service.example.json). Give each app a key and its own long random secret (`openssl rand -hex 32`), and put the same pair in that app's `ZIPSTREAM_HANDOFF_KEY` and `ZIPSTREAM_HANDOFF_SECRET`. Set `pending_dir`, so a reload keeps download IDs handed out just before it. Make the file readable by `zipstream` only.
+5. **Run it** with [`deploy/zipstream-service.service`](deploy/zipstream-service.service) under systemd (`systemctl reload zipstream-service` reloads it), or as a Ploi daemon running `/opt/zipstream/zipstream-local -config /etc/zipstream/config.json` as `zipstream`, with `kill -HUP` on the parent to reload.
+6. **Add a Ploi site** for the service's domain, such as `zips.example.com`, turn on Let's Encrypt, and replace its `location /` with [`deploy/nginx-service.conf`](deploy/nginx-service.conf).
+7. **Point each app at it** (`ZIPSTREAM_HANDOFF_DRIVER=service`, `ZIPSTREAM_HANDOFF_URL=https://zips.example.com`) and run `php artisan zipstream:handoff-check` from the app.
+
+To cut an app off, delete its entry from `config.json`; the server reloads on its own.
+
+Every byte goes from S3 to the service to the visitor, so the box pays for the outgoing traffic. Size its bandwidth for your downloads, not its CPU.
+
 ## Limits
 
 - Files are stored, never compressed.
@@ -125,4 +156,4 @@ go test ./...          # add -short to skip the 5 GB Zip64 test
 go build -o bin/zipstream-local ./cmd/zipstream-local
 ```
 
-The protocol is in the package's design doc. `internal/` holds the shared core, and `cmd/zipstream-local` is the same-box entry point. A separate-service entry point can sit beside it later.
+The protocol is in the package's design doc. `internal/` holds the shared core, and `cmd/zipstream-local` runs both modes: a Unix socket for the same box, or `listen` for service mode.

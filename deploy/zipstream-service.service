@@ -1,0 +1,29 @@
+[Unit]
+Description=zipstream-server in service mode (zip hand-off for remote apps)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Its own user, which can write only the pending folder.
+User=zipstream
+Group=zipstream
+ExecStart=/opt/zipstream/zipstream-local -config /etc/zipstream/config.json
+# A reload starts a new worker; the old one finishes its downloads.
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=2
+# Stop only the parent: it tells the workers to finish their downloads and
+# exits at once. The default (control-group) would kill the workers too.
+KillMode=process
+KillSignal=SIGTERM
+TimeoutStopSec=10
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ReadWritePaths=/var/lib/zipstream
+
+[Install]
+WantedBy=multi-user.target

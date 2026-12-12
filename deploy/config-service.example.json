@@ -1,0 +1,8 @@
+{
+  "listen": "127.0.0.1:8090",
+  "pending_dir": "/var/lib/zipstream/pending",
+  "apps": [
+    {"key": "summit", "secret": "a long random secret, also in that app's ZIPSTREAM_HANDOFF_SECRET"},
+    {"key": "filerocket", "secret": "a different long random secret"}
+  ]
+}
