@@ -224,8 +224,6 @@ func (s *Server) download(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	f := newFanout(cancel)
 	visitor := f.add(w, false)
-	stop := context.AfterFunc(r.Context(), func() { f.kill(visitor, r.Context().Err()) })
-	defer stop()
 	var cw target.Writer
 	var cs *sink
 	var cache *protocol.TargetResult
@@ -234,6 +232,10 @@ func (s *Server) download(w http.ResponseWriter, r *http.Request) {
 			cs = f.add(cw, false)
 		}
 	}
+	// Add the cache first: a visitor already gone is killed at once, and a
+	// fanout with no sink left stops the stream.
+	stop := context.AfterFunc(r.Context(), func() { f.kill(visitor, r.Context().Err()) })
+	defer stop()
 
 	start := time.Now()
 	open := func(ctx context.Context, i int) (io.ReadCloser, error) { return s.Fetch.Open(ctx, e.List.Files[i]) }

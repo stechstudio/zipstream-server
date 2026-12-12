@@ -257,3 +257,37 @@ func putRecorder(t *testing.T, status int) (*httptest.Server, chan putRecord) {
 }
 
 func itoa(n int64) string { return strconv.FormatInt(n, 10) }
+
+// A visitor can be gone before the handler starts streaming. The cache must
+// still be written: the kill for the visitor must not leave the fanout empty.
+func TestCacheCompletesWhenVisitorIsGoneBeforeStreaming(t *testing.T) {
+	root := t.TempDir()
+	os.WriteFile(filepath.Join(root, "a.bin"), bytes.Repeat([]byte("x"), 1<<20), 0o644)
+	cachePath := filepath.Join(root, "cache/out.zip")
+	rec, cbURL := newRecorder(t)
+	hs, s := newServerAndStruct(t, root, store.NewMemory(time.Now))
+	reply := createZip(t, hs.URL, map[string]any{"v": 1, "key": "app1", "callback": cbURL,
+		"files": []map[string]any{{"name": "a.bin", "path": filepath.Join(root, "a.bin")}},
+		"cache": map[string]any{"path": cachePath}})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	req := httptest.NewRequest("GET", "/zips/"+reply.ID, nil).WithContext(ctx)
+	func() {
+		defer func() {
+			if p := recover(); p != nil && p != http.ErrAbortHandler {
+				panic(p)
+			}
+		}()
+		s.Routes().ServeHTTP(httptest.NewRecorder(), req)
+	}()
+
+	cb := rec.wait(t)
+	if cb.Status != protocol.StatusCancelled || cb.Cache == nil || cb.Cache.Status != protocol.StatusCompleted {
+		t.Fatalf("callback %+v cache %+v, want cancelled with a completed cache", cb, cb.Cache)
+	}
+	if fi, err := os.Stat(cachePath); err != nil || fi.Size() != reply.Size {
+		t.Fatalf("cache file: %v %v, want %d bytes", fi, err, reply.Size)
+	}
+	noParts(t, filepath.Dir(cachePath))
+}
