@@ -253,7 +253,9 @@ func (s *Server) download(w http.ResponseWriter, r *http.Request) {
 	cb := protocol.Callback{ID: id, Status: protocol.StatusCompleted, Bytes: visitor.n, Cache: cache}
 	switch {
 	case got:
-	case !f.alive(visitor):
+	// The kill runs in its own goroutine, so the stream can see the visitor's
+	// context end before the visitor is marked dead.
+	case !f.alive(visitor) || r.Context().Err() != nil:
 		cb.Status = protocol.StatusCancelled
 	default:
 		msg := "stream stopped"
@@ -302,10 +304,6 @@ func (s *Server) save(w http.ResponseWriter, r *http.Request, list protocol.List
 	}
 	f := newFanout(cancel)
 	ss := f.add(sw, true)
-	// Fail the next write as soon as the app leaves: copying a big local file
-	// doesn't watch the context, and must not end in a rename.
-	stop := context.AfterFunc(r.Context(), func() { f.kill(ss, r.Context().Err()) })
-	defer stop()
 	var cw target.Writer
 	var cs *sink
 	var cache *protocol.TargetResult
@@ -314,6 +312,11 @@ func (s *Server) save(w http.ResponseWriter, r *http.Request, list protocol.List
 			cs = f.add(cw, false)
 		}
 	}
+	// Fail the next write as soon as the app leaves: copying a big local file
+	// doesn't watch the context, and must not end in a rename. Registered
+	// after the sinks are added, as an app already gone is killed at once.
+	stop := context.AfterFunc(r.Context(), func() { f.kill(ss, r.Context().Err()) })
+	defer stop()
 
 	start := time.Now()
 	open := func(ctx context.Context, i int) (io.ReadCloser, error) { return s.Fetch.Open(ctx, list.Files[i]) }

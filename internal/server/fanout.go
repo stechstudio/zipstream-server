@@ -28,6 +28,8 @@ func newFanout(cancel context.CancelFunc) *fanout { return &fanout{cancel: cance
 
 func (f *fanout) add(w io.Writer, required bool) *sink {
 	s := &sink{w: w, required: required}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.sinks = append(f.sinks, s)
 	return s
 }

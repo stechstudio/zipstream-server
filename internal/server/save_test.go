@@ -2,12 +2,14 @@ package server
 
 import (
 	"archive/zip"
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -183,4 +185,36 @@ func TestSaveWithCacheFailure(t *testing.T) {
 	if _, err := os.Stat(out); err != nil {
 		t.Errorf("saved file: %v", err)
 	}
+}
+
+// The app can be gone before save starts streaming. The save must fail
+// cleanly, with no data race between the kill and adding the cache sink.
+func TestSaveWithCacheWhenCallerIsGoneBeforeStart(t *testing.T) {
+	root := t.TempDir()
+	os.WriteFile(filepath.Join(root, "a.txt"), []byte("hello"), 0o644)
+	_, s := newServerAndStruct(t, root, store.NewMemory(time.Now))
+	body, _ := json.Marshal(map[string]any{"v": 1, "key": "app1", "callback": "http://127.0.0.1:9/cb",
+		"files": []map[string]any{{"name": "a.txt", "path": filepath.Join(root, "a.txt")}},
+		"save":  map[string]any{"path": filepath.Join(root, "out/save.zip")},
+		"cache": map[string]any{"path": filepath.Join(root, "out/cache.zip")}})
+
+	for i := 0; i < 50; i++ {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		req := httptest.NewRequest("POST", "/zips", bytes.NewReader(body)).WithContext(ctx)
+		ts := time.Now().Unix()
+		req.Header.Set(protocol.HeaderTimestamp, strconv.FormatInt(ts, 10))
+		req.Header.Set(protocol.HeaderSignature, protocol.Sign(secret, ts, body))
+		rec := httptest.NewRecorder()
+		s.Routes().ServeHTTP(rec, req)
+		if rec.Code != 502 {
+			t.Fatalf("status %d %s, want 502", rec.Code, rec.Body)
+		}
+	}
+	for _, p := range []string{"out/save.zip", "out/cache.zip"} {
+		if _, err := os.Stat(filepath.Join(root, p)); err == nil {
+			t.Errorf("%s exists after the caller left", p)
+		}
+	}
+	noParts(t, filepath.Join(root, "out"))
 }
