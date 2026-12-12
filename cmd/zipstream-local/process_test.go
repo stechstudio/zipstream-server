@@ -697,3 +697,81 @@ func TestParentStopsWhenTheSocketMoves(t *testing.T) {
 		t.Fatalf("log:\n%s", r.log.String())
 	}
 }
+
+// draining reads the file a draining worker keeps beside the socket: whether
+// it exists, the downloads it reports, and whether its lock is still held.
+func (r *rig) draining(pid int) (exists bool, count int, locked bool) {
+	r.t.Helper()
+	path := fmt.Sprintf("%s.draining.%d", r.sock, pid)
+	f, err := os.Open(path)
+	if err != nil {
+		return false, 0, false
+	}
+	defer f.Close()
+	b, _ := io.ReadAll(f)
+	count, _ = strconv.Atoi(strings.TrimSpace(string(b)))
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB); err != nil {
+		locked = true
+	} else {
+		syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	}
+	return true, count, locked
+}
+
+func (r *rig) checkDraining(pid, want int) {
+	r.t.Helper()
+	r.waitFor(fmt.Sprintf("worker %d to report %d downloads", pid, want), func() bool {
+		ok, n, locked := r.draining(pid)
+		return ok && locked && n == want
+	})
+}
+
+// A worker draining after a reload says how many downloads it still has, so
+// zipstream:status can count them; the file goes when it's done.
+func TestDrainingWorkerReportsItsDownloadsAfterReload(t *testing.T) {
+	r := newRig(t)
+	r.start(binary(t, "vtest"))
+	old := r.mustHealth()
+	d := r.startDownload(r.mustCreate())
+	r.touch()
+	r.waitNewWorker(old)
+	r.checkDraining(old.PID, 1)
+	r.finish(d)
+	r.waitGone(old.PID)
+	if ok, _, _ := r.draining(old.PID); ok {
+		t.Fatal("draining file left behind")
+	}
+}
+
+// After the parent stops, as on a supervisor restart, no process knows about
+// the worker it left draining, so the worker must report itself.
+func TestDrainingWorkerReportsItsDownloadsAfterRestart(t *testing.T) {
+	r := newRig(t)
+	bin := binary(t, "vtest")
+	r.start(bin)
+	worker := r.mustHealth().PID
+	d := r.startDownload(r.mustCreate())
+	r.cmd.Process.Signal(syscall.SIGTERM)
+	r.waitExit(time.Second)
+	r.start(bin)
+	r.checkDraining(worker, 1)
+	r.finish(d)
+	r.waitGone(worker)
+	if ok, _, _ := r.draining(worker); ok {
+		t.Fatal("draining file left behind")
+	}
+}
+
+// A worker killed mid-drain leaves its file unlocked; the next parent clears it.
+func TestParentClearsStaleDrainingFiles(t *testing.T) {
+	r := newRig(t)
+	stale := r.sock + ".draining.99999"
+	if err := os.WriteFile(stale, []byte("         3\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r.start(binary(t, "vtest"))
+	r.mustHealth()
+	if _, err := os.Stat(stale); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stale draining file kept: %v", err)
+	}
+}

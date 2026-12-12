@@ -51,6 +51,9 @@ type Server struct {
 	active    atomic.Int64
 }
 
+// Active is the number of zips being streamed right now.
+func (s *Server) Active() int64 { return s.active.Load() }
+
 // WaitCallbacks waits for callbacks still being sent, or for ctx to end.
 func (s *Server) WaitCallbacks(ctx context.Context) error {
 	done := make(chan struct{})

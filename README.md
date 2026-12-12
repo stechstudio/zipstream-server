@@ -35,7 +35,7 @@ Only one parent can hold a socket: a second one on the same config exits with an
 
 On `SIGTERM` the parent tells its workers to finish up and exits at once, so a restart never waits on downloads, and none are cut off. Under systemd this needs `KillMode=process`; otherwise systemd kills the workers too.
 
-`GET /health` over the socket reports the build, when the worker started, the hash of its config, and the downloads in progress.
+`GET /health` over the socket reports the build, when the worker started, the hash of its config, and the downloads in progress. Older workers still finishing downloads no longer answer it, so each one writes its count to `<socket>.draining.<pid>` and holds a lock on that file until it exits. A file nobody holds a lock on is stale, and the next parent removes it.
 
 ## Manual install
 

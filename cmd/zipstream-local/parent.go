@@ -55,6 +55,7 @@ func runParent(self, cfgPath string) error {
 	if err != nil {
 		return err
 	}
+	clearStaleDraining(cfg.Socket)
 	ln, err := listen(cfg)
 	if err != nil {
 		return err

@@ -124,6 +124,7 @@ func serve(ctx context.Context, cfg config.Config, build string, ln net.Listener
 	case <-ctx.Done():
 	}
 	log.Printf("draining; waiting up to %s for downloads in flight", drainDeadline)
+	defer reportDraining(cfg.Socket, zs.Active)()
 	sctx, cancel := context.WithTimeout(context.Background(), drainDeadline)
 	defer cancel()
 	// Each open connection answers its current request, then closes. Serve
