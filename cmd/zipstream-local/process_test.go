@@ -607,3 +607,58 @@ func TestChangedSecretTakesEffect(t *testing.T) {
 		t.Fatal("old secret still accepted")
 	}
 }
+
+// A second parent on the same config, say a manual run beside the daemon,
+// must not take the socket from the running one.
+func TestSecondParentRefusesTheSocket(t *testing.T) {
+	r := newRig(t)
+	bin := binary(t, "vtest")
+	r.start(bin)
+	first := r.mustHealth().PID
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, bin, "-config", r.cfg).CombinedOutput()
+	var ee *exec.ExitError
+	if !errors.As(err, &ee) || ee.ExitCode() != 1 {
+		t.Fatalf("second parent: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "another zipstream-server already holds this socket") {
+		t.Fatalf("output:\n%s", out)
+	}
+	if h := r.mustHealth(); h.PID != first {
+		t.Fatalf("socket served by worker %d, not %d", h.PID, first)
+	}
+}
+
+// Nothing can reach a parent whose socket file is gone, so it stops and the
+// supervisor starts one that binds a fresh socket.
+func TestParentStopsWhenItsSocketIsGone(t *testing.T) {
+	r := newRig(t)
+	r.start(binary(t, "vtest"))
+	os.Remove(r.sock)
+	if code := r.waitExit(3 * time.Second); code != 1 {
+		t.Fatalf("parent exit %d, want 1", code)
+	}
+	if !strings.Contains(r.log.String(), "was removed or replaced") {
+		t.Fatalf("log:\n%s", r.log.String())
+	}
+}
+
+// A restart mid-download: the new parent takes the socket while the old
+// worker finishes. Nothing the old processes hold may block the new parent.
+func TestRestartServesWhileOldDownloadFinishes(t *testing.T) {
+	r := newRig(t)
+	bin := binary(t, "vtest")
+	r.start(bin)
+	worker := r.mustHealth().PID
+	d := r.startDownload(r.mustCreate())
+	r.cmd.Process.Signal(syscall.SIGTERM)
+	r.waitExit(time.Second)
+
+	r.start(bin)
+	if h := r.mustHealth(); h.PID == worker {
+		t.Fatalf("old worker %d still answering", worker)
+	}
+	r.finish(d)
+	r.waitGone(worker)
+}

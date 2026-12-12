@@ -30,6 +30,12 @@ type parent struct {
 	// connection arrives.
 	raw   syscall.RawConn
 	spawn chan func()
+	// lock is held for the parent's life, so a second parent on this socket
+	// fails. It lives here, not in a local: a collected *os.File closes and
+	// silently drops the lock.
+	lock    *os.File
+	sock    string
+	sockIno uint64 // the socket file we bound, to notice it go away
 }
 
 type worker struct {
@@ -45,7 +51,15 @@ func runParent(self, cfgPath string) error {
 	if err != nil {
 		return err
 	}
+	lock, err := lockSocket(cfg.Socket)
+	if err != nil {
+		return err
+	}
 	ln, err := listen(cfg)
+	if err != nil {
+		return err
+	}
+	st, err := os.Stat(cfg.Socket)
 	if err != nil {
 		return err
 	}
@@ -57,7 +71,8 @@ func runParent(self, cfgPath string) error {
 	if err != nil {
 		return err
 	}
-	p := &parent{self: self, path: path, cfgPath: cfgPath, raw: raw, spawn: make(chan func())}
+	p := &parent{self: self, path: path, cfgPath: cfgPath, raw: raw, spawn: make(chan func()),
+		lock: lock, sock: cfg.Socket, sockIno: inode(st)}
 	go spawner(p.spawn)
 
 	sigs := make(chan os.Signal, 4)
@@ -131,6 +146,10 @@ func runParent(self, cfgPath string) error {
 			stopAll()
 			return nil
 		case <-tick.C:
+			if err := p.checkSocket(); err != nil {
+				stopAll()
+				return err
+			}
 			if pending == nil {
 				if s := p.state(); s != activeState && !(failed && s == failedState) {
 					reload(s)
@@ -170,12 +189,45 @@ func (p *parent) state() fileState {
 	var s fileState
 	if st, err := os.Stat(p.cfgPath); err == nil {
 		s.mod, s.size = st.ModTime(), st.Size()
-		if sys, ok := st.Sys().(*syscall.Stat_t); ok {
-			s.ino = uint64(sys.Ino)
-		}
+		s.ino = inode(st)
 	}
 	s.link, _ = os.Readlink(p.self) // empty when self isn't a link
 	return s
+}
+
+// lockSocket locks <socket>.lock, so a second parent on the same socket
+// fails instead of taking it over. Workers don't inherit the lock: Go opens
+// files close-on-exec, and workers get only the fds the parent lists.
+func lockSocket(sock string) (*os.File, error) {
+	f, err := os.OpenFile(sock+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, fmt.Errorf("another zipstream-server already holds this socket (%s)", sock)
+		}
+		return nil, err
+	}
+	return f, nil
+}
+
+// checkSocket fails once the socket file is gone or is another file: nothing
+// can reach us then, and a fresh parent binds a new one.
+func (p *parent) checkSocket() error {
+	st, err := os.Stat(p.sock)
+	if errors.Is(err, os.ErrNotExist) || (err == nil && inode(st) != p.sockIno) {
+		return fmt.Errorf("socket %s was removed or replaced; stopping so the supervisor starts a fresh server", p.sock)
+	}
+	return nil
+}
+
+func inode(st os.FileInfo) uint64 {
+	if sys, ok := st.Sys().(*syscall.Stat_t); ok {
+		return uint64(sys.Ino)
+	}
+	return 0
 }
 
 func keys(m map[*worker]bool) []*worker {
