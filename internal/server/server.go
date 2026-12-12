@@ -20,6 +20,7 @@ import (
 	"github.com/stechstudio/zipstream-server/internal/fetch"
 	"github.com/stechstudio/zipstream-server/internal/protocol"
 	"github.com/stechstudio/zipstream-server/internal/store"
+	"github.com/stechstudio/zipstream-server/internal/target"
 	"github.com/stechstudio/zipstream-server/internal/zip"
 )
 
@@ -37,6 +38,7 @@ type Server struct {
 	Store    store.Store
 	Fetch    *fetch.Fetcher
 	Callback *callback.Sender
+	Put      *http.Client // sends zips to url targets
 	TTL      time.Duration
 	Prefetch zip.Prefetch
 	Now      func() time.Time
@@ -113,6 +115,14 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	for _, t := range []*protocol.Target{list.Cache, list.Save} {
+		if t != nil && t.Path != "" {
+			if e := target.CheckPath(t.Path, app.AllowedRoots); e != nil {
+				refuse(w, e)
+				return
+			}
+		}
+	}
 	sizes, e := s.Fetch.Sizes(r.Context(), list.Files)
 	if e != nil {
 		refuse(w, e)
@@ -146,15 +156,36 @@ func newID() string {
 	return hex.EncodeToString(b)
 }
 
-type countingWriter struct {
-	w io.Writer
-	n int64
+func failed(msg string) *protocol.TargetResult {
+	return &protocol.TargetResult{Status: protocol.StatusFailed, Error: &msg}
 }
 
-func (c *countingWriter) Write(p []byte) (int, error) {
-	n, err := c.w.Write(p)
-	c.n += int64(n)
-	return n, err
+// openCache starts the cache copy, or says why there won't be one.
+func (s *Server) openCache(ctx context.Context, t *protocol.Target, id string, size int64) (target.Writer, *protocol.TargetResult) {
+	if msg := t.TooLarge(size); msg != nil {
+		return nil, failed(*msg)
+	}
+	cw, err := target.Open(ctx, *t, id, size, s.Put)
+	if err != nil {
+		return nil, failed(err.Error())
+	}
+	return cw, nil
+}
+
+// finishCache commits the cache if it got the whole zip, and aborts it otherwise.
+func finishCache(f *fanout, cs *sink, cw target.Writer, streamErr error) *protocol.TargetResult {
+	switch {
+	case !f.alive(cs):
+		cw.Abort()
+		return failed(cs.err.Error())
+	case streamErr != nil:
+		cw.Abort()
+		return failed(streamErr.Error())
+	}
+	if err := cw.Commit(); err != nil {
+		return failed(err.Error())
+	}
+	return &protocol.TargetResult{Status: protocol.StatusCompleted}
 }
 
 func (s *Server) download(w http.ResponseWriter, r *http.Request) {
@@ -179,23 +210,53 @@ func (s *Server) download(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	http.NewResponseController(w).Flush()
 
-	start := time.Now()
-	cw := &countingWriter{w: w}
-	open := func(ctx context.Context, i int) (io.ReadCloser, error) { return s.Fetch.Open(ctx, e.List.Files[i]) }
-	err := zip.Stream(r.Context(), cw, entriesFor(e.List, e.Sizes), e.List.Comment, open, s.Prefetch)
-	if err == nil {
-		http.NewResponseController(w).Flush()
+	// A cache outlives its visitor: when the visitor leaves, the zip keeps
+	// going into the cache alone, so the next request finds it.
+	base := r.Context()
+	if e.List.Cache != nil {
+		base = context.WithoutCancel(base)
+	}
+	ctx, cancel := context.WithCancel(base)
+	defer cancel()
+	f := newFanout(cancel)
+	visitor := f.add(w, false)
+	stop := context.AfterFunc(r.Context(), func() { f.kill(visitor, r.Context().Err()) })
+	defer stop()
+	var cw target.Writer
+	var cs *sink
+	var cache *protocol.TargetResult
+	if e.List.Cache != nil {
+		if cw, cache = s.openCache(ctx, e.List.Cache, id, e.Size); cw != nil {
+			cs = f.add(cw, false)
+		}
 	}
 
-	cb := protocol.Callback{ID: id, Status: protocol.StatusCompleted, Bytes: cw.n}
+	start := time.Now()
+	open := func(ctx context.Context, i int) (io.ReadCloser, error) { return s.Fetch.Open(ctx, e.List.Files[i]) }
+	err := zip.Stream(ctx, f, entriesFor(e.List, e.Sizes), e.List.Comment, open, s.Prefetch)
+	// The visitor got the zip if every byte was written to it, even if it
+	// hung up straight after.
+	got := err == nil && visitor.n == e.Size
+	if got {
+		http.NewResponseController(w).Flush()
+	}
+	if cs != nil {
+		cache = finishCache(f, cs, cw, err)
+	}
+
+	cb := protocol.Callback{ID: id, Status: protocol.StatusCompleted, Bytes: visitor.n, Cache: cache}
 	switch {
-	case err != nil && r.Context().Err() != nil:
+	case got:
+	case !f.alive(visitor):
 		cb.Status = protocol.StatusCancelled
-	case err != nil:
-		msg := err.Error()
+	default:
+		msg := "stream stopped"
+		if err != nil {
+			msg = err.Error()
+		}
 		cb.Status, cb.Error = protocol.StatusFailed, &msg
 	}
-	log.Printf("zip %s %s: %d of %d bytes, %d files in %s", id, cb.Status, cw.n, e.Size, len(e.List.Files), time.Since(start))
+	log.Printf("zip %s %s: %d of %d bytes, %d files in %s%s", id, cb.Status, visitor.n, e.Size, len(e.List.Files), time.Since(start), cacheLog(cache))
 	if err != nil {
 		log.Printf("zip %s: %v", id, err)
 	}
@@ -211,10 +272,20 @@ func (s *Server) download(w http.ResponseWriter, r *http.Request) {
 			log.Printf("zip %s: %v", id, cerr)
 		}
 	}()
-	if err != nil {
+	if !got {
 		// Headers are gone; a cut-off body is how the customer learns it failed.
 		panic(http.ErrAbortHandler)
 	}
+}
+
+func cacheLog(c *protocol.TargetResult) string {
+	switch {
+	case c == nil:
+		return ""
+	case c.Error != nil:
+		return "; cache " + c.Status + ": " + *c.Error
+	}
+	return "; cache " + c.Status
 }
 
 func (s *Server) health(w http.ResponseWriter, r *http.Request) {

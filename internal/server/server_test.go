@@ -78,6 +78,7 @@ func newServerAndStruct(t *testing.T, root string, st store.Store) (*httptest.Se
 		Prefetch: zw.Prefetch{Depth: 4, Budget: 1 << 20},
 		Now:      time.Now,
 		Build:    "test",
+		Put:      http.DefaultClient,
 	}
 	hs := httptest.NewServer(s.Routes())
 	t.Cleanup(hs.Close)

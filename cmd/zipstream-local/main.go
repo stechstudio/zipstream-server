@@ -83,6 +83,7 @@ func newServer(cfg config.Config, build string) (*server.Server, error) {
 		Store:    st,
 		Fetch:    &fetch.Fetcher{Client: client},
 		Callback: &callback.Sender{Client: &http.Client{Timeout: 10 * time.Second}},
+		Put:      client,
 		TTL:      unusedTTL,
 		Prefetch: zip.Prefetch{Depth: cfg.Prefetch.Depth, Budget: int64(cfg.Prefetch.BudgetMB) << 20},
 		Now:      time.Now,
