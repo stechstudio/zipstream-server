@@ -72,6 +72,7 @@ type rig struct {
 	err      error
 	client   *http.Client
 	callback string // the callback URL zips are created with, if any
+	mode     string // socket_mode in the config; 0600 when empty
 }
 
 // logFile is where the parent and its workers write. A file, not a pipe:
@@ -115,8 +116,12 @@ func newRig(t *testing.T) *rig {
 }
 
 func (r *rig) writeConfig(secret string) {
+	mode := r.mode
+	if mode == "" {
+		mode = "0600"
+	}
 	b, _ := json.Marshal(map[string]any{
-		"socket": r.sock, "socket_mode": "0600", "pending_dir": filepath.Join(r.dir, "pending"),
+		"socket": r.sock, "socket_mode": mode, "pending_dir": filepath.Join(r.dir, "pending"),
 		"apps": []map[string]any{{"key": "app1", "secret": secret, "allowed_roots": []string{r.root}}},
 	})
 	tmp := r.cfg + ".tmp"
@@ -661,4 +666,34 @@ func TestRestartServesWhileOldDownloadFinishes(t *testing.T) {
 	}
 	r.finish(d)
 	r.waitGone(worker)
+}
+
+// A reload applies a new socket_mode, so changing who may connect needs no
+// restart.
+func TestReloadAppliesSocketMode(t *testing.T) {
+	r := newRig(t)
+	r.start(binary(t, "vtest"))
+	old := r.mustHealth()
+	r.mode = "0660"
+	r.writeConfig(r.secret)
+	r.waitNewWorker(old)
+	st, _ := os.Stat(r.sock)
+	if st.Mode().Perm() != 0o660 {
+		t.Fatalf("socket mode %o, want 660", st.Mode().Perm())
+	}
+}
+
+// Moving the socket takes a new parent: this one stops, and the supervisor
+// starts one on the new path.
+func TestParentStopsWhenTheSocketMoves(t *testing.T) {
+	r := newRig(t)
+	r.start(binary(t, "vtest"))
+	r.sock = filepath.Join(r.dir, "t.sock")
+	r.writeConfig(r.secret)
+	if code := r.waitExit(3 * time.Second); code != 1 {
+		t.Fatalf("parent exit %d, want 1", code)
+	}
+	if !strings.Contains(r.log.String(), "the socket moved") {
+		t.Fatalf("log:\n%s", r.log.String())
+	}
 }

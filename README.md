@@ -29,7 +29,9 @@ The package's [README](https://github.com/stechstudio/laravel-zipstream#hand-off
 
 ## Reloads and restarts
 
-The server runs as a parent process that holds the socket, and a worker that serves it. The parent starts a new worker when `config.json` changes, when the binary it was started from changes (it follows a symlink such as `bin/current`), or on `SIGHUP`. Once the new worker is ready, the old one stops taking downloads and finishes the ones it is streaming, for up to 30 minutes. If the new worker fails to start, the old one keeps serving.
+The server runs as a parent process that holds the socket, and a worker that serves it. The parent starts a new worker when `config.json` changes, when the binary it was started from changes (it follows a symlink such as `bin/current`), or on `SIGHUP`. Once the new worker is ready, the old one stops taking downloads and finishes the ones it is streaming, for up to 30 minutes. If the new worker fails to start, the old one keeps serving. A reload applies a new `socket_mode` to the socket. A new `socket` path can't be applied in place, so the parent stops and leaves the restart to the supervisor.
+
+Only one parent can hold a socket: a second one on the same config exits with an error. If the socket file is removed or replaced, the parent stops too.
 
 On `SIGTERM` the parent tells its workers to finish up and exits at once, so a restart never waits on downloads, and none are cut off. Under systemd this needs `KillMode=process`; otherwise systemd kills the workers too.
 

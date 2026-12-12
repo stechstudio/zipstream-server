@@ -102,15 +102,19 @@ func runParent(self, cfgPath string) error {
 	)
 	defer tick.Stop()
 
-	reload := func(s fileState) {
+	reload := func(s fileState) error {
+		if err := p.applySocket(); err != nil {
+			return err
+		}
 		w, err := p.start()
 		if err != nil {
 			log.Printf("reload: %v; worker %d keeps serving", err, active.pid)
 			failedState, failed = s, true
-			return
+			return nil
 		}
 		log.Printf("reload: started worker %d", w.pid)
 		pending, pendingState, pendingTimer = w, s, time.NewTimer(readyTimeout)
+		return nil
 	}
 	giveUp := func(why string) {
 		log.Printf("reload: worker %d %s; worker %d keeps serving until the files change again", pending.pid, why, active.pid)
@@ -138,7 +142,10 @@ func runParent(self, cfgPath string) error {
 			if s == syscall.SIGHUP {
 				if pending == nil {
 					log.Printf("SIGHUP: reloading")
-					reload(p.state())
+					if err := reload(p.state()); err != nil {
+						stopAll()
+						return err
+					}
 				}
 				continue
 			}
@@ -152,7 +159,10 @@ func runParent(self, cfgPath string) error {
 			}
 			if pending == nil {
 				if s := p.state(); s != activeState && !(failed && s == failedState) {
-					reload(s)
+					if err := reload(s); err != nil {
+						stopAll()
+						return err
+					}
 				}
 			}
 		case <-pendingReady:
@@ -219,6 +229,26 @@ func (p *parent) checkSocket() error {
 	st, err := os.Stat(p.sock)
 	if errors.Is(err, os.ErrNotExist) || (err == nil && inode(st) != p.sockIno) {
 		return fmt.Errorf("socket %s was removed or replaced; stopping so the supervisor starts a fresh server", p.sock)
+	}
+	return nil
+}
+
+// applySocket applies the config's socket_mode to the socket we hold. A new
+// socket path fails instead: moving the socket takes a new parent.
+func (p *parent) applySocket() error {
+	cfg, err := config.Load(p.cfgPath)
+	if err != nil {
+		return nil // the new worker fails on it too, and the reload reports why
+	}
+	if cfg.Socket != p.sock {
+		return fmt.Errorf("the socket moved from %s to %s; stopping so the supervisor starts a server on the new path", p.sock, cfg.Socket)
+	}
+	mode, err := cfg.Mode()
+	if err != nil {
+		return nil
+	}
+	if err := os.Chmod(p.sock, mode); err != nil {
+		log.Printf("reload: %v", err)
 	}
 	return nil
 }
