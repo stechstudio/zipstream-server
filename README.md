@@ -67,7 +67,7 @@ Check it against `checksums.txt` on the release page.
 }
 ```
 
-- `key` and `secret` must match the app's `ZIPSTREAM_HANDOFF_KEY` and `ZIPSTREAM_HANDOFF_SECRET`. Make the secret with `openssl rand -hex 32`, and use a different one per app.
+- `key` and `secret` must match the app's `ZIPSTREAM_HANDOFF_KEY` and `ZIPSTREAM_HANDOFF_SECRET`. Make the secret with `openssl rand -hex 32`, use a different one per app, and set it in the app's `.env`: without it, the app derives its own from `APP_KEY`.
 - `allowed_roots` lists the folders the server may read local files from, for that app only. S3 and URL files don't need it.
 - `pending_dir` keeps download IDs on disk, so an ID made just before a reload still works after it. Without it, IDs live in memory.
 - Make the file readable only by the server's user: `chmod 600`.
