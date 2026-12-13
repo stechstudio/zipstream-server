@@ -239,3 +239,73 @@ func TestBlockedSizeLookupRefused(t *testing.T) {
 		t.Fatalf("got %+v", err)
 	}
 }
+
+// hang answers nothing until the client gives up.
+func hang(w http.ResponseWriter, r *http.Request) {
+	select {
+	case <-r.Context().Done():
+	case <-time.After(5 * time.Second):
+	}
+}
+
+func idleFetcher() *Fetcher {
+	f := newFetcher()
+	f.Idle = 50 * time.Millisecond
+	return f
+}
+
+func TestOpenGivesUpWhenNoAnswer(t *testing.T) {
+	s, _ := serve(t, hang)
+	start := time.Now()
+	_, err := idleFetcher().Open(context.Background(), protocol.File{Name: "a", URL: s.URL})
+	if err == nil || !strings.Contains(err.Error(), "no answer in 50ms") {
+		t.Fatalf("got %v", err)
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Fatalf("took %s", time.Since(start))
+	}
+}
+
+func TestSizeLookupGivesUpWhenNoAnswer(t *testing.T) {
+	s, _ := serve(t, hang)
+	_, err := idleFetcher().Sizes(context.Background(), []protocol.File{{Name: "a", URL: s.URL}})
+	if err == nil || !strings.Contains(err.Message, "a: size lookup failed") || !strings.Contains(err.Message, "no answer in 50ms") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestOpenFailsBodyThatStopsSending(t *testing.T) {
+	s, _ := serve(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "100")
+		w.Write(make([]byte, 10))
+		w.(http.Flusher).Flush()
+		hang(w, r)
+	})
+	body, err := idleFetcher().Open(context.Background(), protocol.File{Name: "a", URL: s.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer body.Close()
+	start := time.Now()
+	_, err = io.ReadAll(body)
+	if err == nil || !strings.Contains(err.Error(), "no data for 50ms") {
+		t.Fatalf("got %v", err)
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Fatalf("took %s", time.Since(start))
+	}
+}
+
+func TestOpenBodyWaitsWhileNotRead(t *testing.T) {
+	s, _ := serve(t, func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("hello")) })
+	body, err := idleFetcher().Open(context.Background(), protocol.File{Name: "a", URL: s.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer body.Close()
+	time.Sleep(150 * time.Millisecond) // the zip writer is busy elsewhere
+	got, err := io.ReadAll(body)
+	if err != nil || string(got) != "hello" {
+		t.Fatalf("got %q %v", got, err)
+	}
+}

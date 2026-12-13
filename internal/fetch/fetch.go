@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/stechstudio/zipstream-server/internal/guard"
@@ -24,6 +25,7 @@ type Fetcher struct {
 	Client   *http.Client
 	Attempts int                             // default 3
 	Backoff  func(attempt int) time.Duration // default 200ms, 400ms, ...
+	Idle     time.Duration                   // default 30s; see get
 }
 
 const lookupConcurrency = 16
@@ -42,9 +44,26 @@ func (f *Fetcher) backoff(attempt int) time.Duration {
 	return time.Duration(200<<attempt) * time.Millisecond
 }
 
+func (f *Fetcher) idle() time.Duration {
+	if f.Idle > 0 {
+		return f.Idle
+	}
+	return 30 * time.Second
+}
+
+// get sends a GET. It gives up if the source sends no headers within Idle,
+// and a Read of the body it returns fails if no data comes within Idle. The
+// clock runs only while waiting on the source, not while the caller holds
+// the body unread.
 func (f *Fetcher) get(ctx context.Context, src string, rangeHeader string) (*http.Response, error) {
+	idle := f.idle()
+	ctx, cancel := context.WithCancel(ctx)
+	late := new(atomic.Bool)
+	timer := time.AfterFunc(idle, func() { late.Store(true); cancel() })
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, src, nil)
 	if err != nil {
+		timer.Stop()
+		cancel()
 		return nil, errors.New("bad source url")
 	}
 	// Ask for raw bytes; this also stops net/http from decompressing.
@@ -53,12 +72,46 @@ func (f *Fetcher) get(ctx context.Context, src string, rangeHeader string) (*htt
 		req.Header.Set("Range", rangeHeader)
 	}
 	res, err := f.Client.Do(req)
-	var ue *url.Error
-	if errors.As(err, &ue) {
-		// A presigned URL's query holds its signature: keep it out of logs and callbacks.
-		ue.URL = withoutQuery(ue.URL)
+	timer.Stop()
+	if err != nil {
+		cancel()
+		if late.Load() {
+			return nil, fmt.Errorf("no answer in %s", idle)
+		}
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			// A presigned URL's query holds its signature: keep it out of logs and callbacks.
+			ue.URL = withoutQuery(ue.URL)
+		}
+		return nil, err
 	}
-	return res, err
+	res.Body = &idleBody{ReadCloser: res.Body, timer: timer, idle: idle, late: late, cancel: cancel}
+	return res, nil
+}
+
+// idleBody fails a Read that waits longer than idle for data.
+type idleBody struct {
+	io.ReadCloser
+	timer  *time.Timer
+	idle   time.Duration
+	late   *atomic.Bool
+	cancel context.CancelFunc
+}
+
+func (b *idleBody) Read(p []byte) (int, error) {
+	b.timer.Reset(b.idle)
+	n, err := b.ReadCloser.Read(p)
+	b.timer.Stop()
+	if err != nil && b.late.Load() {
+		err = fmt.Errorf("no data for %s", b.idle)
+	}
+	return n, err
+}
+
+func (b *idleBody) Close() error {
+	b.timer.Stop()
+	b.cancel()
+	return b.ReadCloser.Close()
 }
 
 func withoutQuery(raw string) string {
