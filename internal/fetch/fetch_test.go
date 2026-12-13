@@ -58,6 +58,22 @@ func TestSizeFromContentLengthWhenRangeIgnored(t *testing.T) {
 	}
 }
 
+// R2 answers bytes=0-0 on an empty object with 416 and no Content-Range; S3 adds "bytes */0".
+func TestSizeOfEmptyObjectFrom416(t *testing.T) {
+	for _, cr := range []string{"", "bytes */0"} {
+		s, _ := serve(t, func(w http.ResponseWriter, r *http.Request) {
+			if cr != "" {
+				w.Header().Set("Content-Range", cr)
+			}
+			w.WriteHeader(416)
+		})
+		sizes, err := newFetcher().Sizes(context.Background(), []protocol.File{{Name: "a", URL: s.URL}})
+		if err != nil || sizes[0] != 0 {
+			t.Fatalf("Content-Range %q: got %v %v", cr, sizes, err)
+		}
+	}
+}
+
 func TestSizeUnknownWithoutLength(t *testing.T) {
 	s, _ := serve(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte("chunk"))
