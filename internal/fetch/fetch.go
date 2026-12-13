@@ -125,6 +125,9 @@ func (f *Fetcher) urlSize(ctx context.Context, file protocol.File) (int64, *prot
 			}
 		}
 		return 0, unknown(file, "unreadable Content-Range %q", cr)
+	case http.StatusRequestedRangeNotSatisfiable:
+		// Only an empty object can't satisfy bytes=0-0. R2 sends no Content-Range; S3 sends "bytes */0".
+		return 0, nil
 	case http.StatusOK:
 		if res.ContentLength >= 0 {
 			return res.ContentLength, nil
