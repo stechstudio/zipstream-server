@@ -1,6 +1,6 @@
 # zipstream-server
 
-The hand-off server for [laravel-zipstream](https://github.com/stechstudio/laravel-zipstream). Your Laravel app decides what goes in a zip, then hands the download to this server, and the PHP worker is free in milliseconds. The server streams the zip straight from S3, URLs or local disk, using about a third of the CPU PHP does, and under 1 MB of memory per download.
+The hand-off server for [laravel-zipstream](https://github.com/stechstudio/laravel-zipstream). Your Laravel app decides what goes in a zip, then hands the download to this server, and the PHP worker is free in milliseconds. The server streams the zip straight from S3, URLs or local disk, using about half the CPU PHP does, and under 1 MB of memory per download.
 
 ```php
 return Zip::create('photos.zip', $files)->handoff();
@@ -34,7 +34,7 @@ php artisan zipstream:install   # download, verify, and print the nginx block
 php artisan zipstream:serve     # the daemon command, for Ploi, Forge, supervisor or systemd
 ```
 
-The package's [README](https://github.com/stechstudio/laravel-zipstream#hand-off-downloads-to-zipstream-server) has the full steps, including deploys and upgrades. [`deploy/zipstream.service`](deploy/zipstream.service) is a systemd unit for `zipstream:serve`.
+The package's [README](https://github.com/stechstudio/laravel-zipstream#hand-off-the-zip) has the full steps, including deploys and upgrades. [`deploy/zipstream.service`](deploy/zipstream.service) is a systemd unit for `zipstream:serve`.
 
 ## Reloads and restarts
 
