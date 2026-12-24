@@ -6,7 +6,7 @@ import (
 )
 
 func TestDecode(t *testing.T) {
-	bigData := `"` + strings.Repeat("QUFB", 349526) + `"` // 1048578 bytes decoded
+	bigData := `"` + strings.Repeat("QUFB", MaxData/3+1) + `"` // just over MaxData once decoded
 	cases := []struct {
 		name, body, code string
 	}{

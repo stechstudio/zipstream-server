@@ -15,7 +15,7 @@ const Version = 1
 
 // Limits from the spec.
 const (
-	MaxData     = 1 << 20 // all inline data in one list, decoded
+	MaxData     = 8 << 20 // all inline data in one list, decoded
 	maxFieldLen = 0xFFFF  // zip names and comments are 16-bit lengths
 )
 

@@ -145,7 +145,7 @@ Every byte goes from S3 to the service to the visitor, so the box pays for the o
 - Files are stored, never compressed.
 - A presigned S3 URL dies when the credentials that signed it expire. With EC2 instance-role credentials that can be under an hour. A download still running then fails on the next file.
 - A source that sends nothing for 30 seconds fails the zip, and so does one that gives no answer in 30 seconds on each of three tries. The visitor gets a cut-off download, and the callback reports the error.
-- Inline data (`addRaw`) is capped at 1 MB per zip.
+- Inline data (`addRaw`) is capped at 8 MB per zip. In service mode, nginx's `client_max_body_size` has to fit the whole list; inline data grows by a third on the way.
 - An unused download ID expires after 60 seconds, and an ID works once.
 - A zip saved or cached to S3 is capped at 5 GB, the most one S3 `PUT` takes. PHP has the same limit. A save over it is refused with `target_too_large`; a cache over it is skipped and the download goes ahead.
 - A cache moves at the visitor's pace. S3 drops an upload that gets no data for about 20 seconds, so a visitor who pauses a big download fails an S3 cache. The download is unaffected, and the next one tries again.
